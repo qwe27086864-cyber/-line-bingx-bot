@@ -28,8 +28,10 @@ HOLDOUT_PASS_ROBUST=float(os.getenv('DISCOVERY_HOLDOUT_PASS_ROBUST','0.08'))
 HOLDOUT_PASS_PF=float(os.getenv('DISCOVERY_HOLDOUT_PASS_PF','1.10'))
 HOLDOUT_FAIL_ROBUST=float(os.getenv('DISCOVERY_HOLDOUT_FAIL_ROBUST','-0.05'))
 HOLDOUT_FAIL_PF=float(os.getenv('DISCOVERY_HOLDOUT_FAIL_PF','0.90'))
+FULL_REFRESH_HOURS=float(os.getenv('DISCOVERY_FULL_REFRESH_HOURS','24'))
+FAMILY_SCHEMA='SIDE_V2'
 HORIZONS=(15,30,60,120,240)
-ENTRIES=('market','delay1','delay3','delay5','atr025','atr050','opposite')
+ENTRIES=('market','delay1','delay3','delay5','atr025','atr050','opposite','retest','wick25','wick50')
 DIM={
  'trend':"split_part(o.pattern_key,'|',2)", 'volume':"split_part(o.pattern_key,'|',3)",
  'spread':"split_part(o.pattern_key,'|',4)", 'regime':"split_part(o.pattern_key,'|',5)",
@@ -117,26 +119,38 @@ def init(c):
 def source_window(c):
  lo,hi,n=read(c,"select min(finalized_at),max(finalized_at),count(*)::int from market_research_v8_outcomes where event_type<>'NORMAL_CONTROL'").fetchone()
  if not lo or not hi: raise RuntimeError('NO_OUTCOMES')
- lock=read(c,"""select epoch_id,dev_start_at,dev_end_at,train_end_at,holdout_start_at,holdout_end_at,status
+ lock=read(c,"""select epoch_id,dev_start_at,dev_end_at,train_end_at,holdout_start_at,holdout_end_at,status,config
                  from core_discovery_validation_lock order by created_at desc limit 1""").fetchone()
- if not lock:
-  epoch='EPOCH-'+uuid.uuid4().hex[:10].upper(); dev_end=hi; split=lo+(dev_end-lo)*TRAIN_FRAC
+
+ def create_epoch(dev_end,reason):
+  epoch='EPOCH-'+uuid.uuid4().hex[:10].upper(); split=lo+(dev_end-lo)*TRAIN_FRAC
   holdout_start=dev_end; holdout_end=holdout_start+timedelta(hours=HOLDOUT_HOURS)
-  cfg={'mode':'FROZEN_FUTURE_HOLDOUT','holdout_hours':HOLDOUT_HOURS,'train_frac':TRAIN_FRAC}
+  cfg={'mode':'FROZEN_FUTURE_HOLDOUT','family_schema':FAMILY_SCHEMA,'holdout_hours':HOLDOUT_HOURS,
+       'train_frac':TRAIN_FRAC,'reason':reason}
   write(c,"""insert into core_discovery_validation_lock(epoch_id,dev_start_at,dev_end_at,train_end_at,holdout_start_at,holdout_end_at,status,config)
              values(%s,%s,%s,%s,%s,%s,'COLLECTING',%s::jsonb)""",(epoch,lo,dev_end,split,holdout_start,holdout_end,jd(cfg)))
-  # Anything seen before the lock is audit history only. It must not drive the new forward-validation cycle.
+  # Start the new SIDE_V2 exam cleanly. Old candidates/history remain for audit, but old family roles do not participate.
+  write(c,"delete from core_discovery_family_state")
   write(c,"""update core_discovery_candidates set
              prelock_paper_metrics=coalesce(prelock_paper_metrics,paper_metrics),paper_metrics=null,forward_start_at=null,
-             holdout_status=null,holdout_metrics=null,holdout_checked_at=null,validation_epoch=%s,failure_streak=0,
-             status=case when coalesce((metrics->>'gate_pass')::boolean,false) then 'PAPER_COLLECTING' else 'WATCH' end,updated_at=now()
-             where retired_at is null""",(epoch,))
+             holdout_status=null,holdout_metrics=null,holdout_checked_at=null,failure_streak=0,
+             family_role=null,family_rank=null,updated_at=now()
+             where retired_at is null""")
   return lo,hi,int(n),dev_end,split,holdout_start,holdout_end,epoch,'COLLECTING'
- epoch,dev_start,dev_end,split,holdout_start,holdout_end,status=lock
+
+ if not lock:
+  return create_epoch(hi,'INITIAL_SIDE_V2')
+ epoch,dev_start,dev_end,split,holdout_start,holdout_end,status,lock_cfg=lock
+ lock_cfg=lock_cfg or {}
  state='READY' if hi>=holdout_end else 'COLLECTING'
  if status!=state and status!='EVALUATED':
   write(c,'update core_discovery_validation_lock set status=%s,updated_at=now() where epoch_id=%s',(state,epoch))
  elif status=='EVALUATED': state='EVALUATED'
+
+ # One-time migration after the old NATIVE/OPPOSITE holdout has been formally evaluated.
+ # This creates a fresh future window; it never reuses the old holdout as the new test set.
+ if state=='EVALUATED' and lock_cfg.get('family_schema')!=FAMILY_SCHEMA:
+  return create_epoch(hi,'MIGRATE_TO_SIDE_V2')
  return dev_start,hi,int(n),dev_end,split,holdout_start,holdout_end,epoch,state
 
 def metric(prefix):
@@ -153,7 +167,8 @@ def metric(prefix):
  avg(mae) filter(where bucket='{prefix}' and filled) {prefix}_mae
  """
 
-def family_of(event_type,entry):
+def family_of(event_type,entry,side=None):
+ if side in ('LONG','SHORT'): return side+'|'+event_type
  return event_type+'|'+('OPPOSITE' if entry=='opposite' else 'NATIVE')
 
 def lifecycle_event(c,run_id,candidate_id,family_key,event_type,event,from_role,to_role,reason,replacement=None,details=None):
@@ -178,28 +193,37 @@ def candidate_quality(metrics):
 
 
 def aggregate(c,gname,dims,split,dev_end):
+ # Chunk by event type so PostgreSQL does not need one huge JSON expansion/sort.
+ # SIDE_V2 also groups by the actual simulated entry side, so LONG and SHORT never mix.
+ events=[r[0] for r in read(c,"""select distinct event_type from market_research_v8_outcomes
+                                  where event_type<>'NORMAL_CONTROL' and finalized_at<=%s
+                                  order by event_type""",(dev_end,)).fetchall()]
+ out=[]
  ds=''.join(f', {DIM[d]} as {d}' for d in dims); dg=''.join(f', {d}' for d in dims)
- sql=f"""with x as(
-  select o.event_type,o.finalized_at{ds},fh.key::int horizon_min,en.key entry,
-   coalesce((en.value->>'filled')::boolean,false) filled,
-   case when coalesce((en.value->>'filled')::boolean,false) then nullif(en.value->>'net','')::double precision end net,
-   case when coalesce((en.value->>'filled')::boolean,false) then nullif(en.value->>'mfe','')::double precision end mfe,
-   case when coalesce((en.value->>'filled')::boolean,false) then nullif(en.value->>'mae','')::double precision end mae,
-   case when o.finalized_at<=%s then 'train' else 'oos' end bucket
-  from market_research_v8_outcomes o
-  cross join lateral jsonb_each(o.payload->'follow') fh
-  cross join lateral jsonb_each(fh.value->'entries') en
-  where o.event_type<>'NORMAL_CONTROL' and o.finalized_at<=%s and fh.key~'^[0-9]+$' and fh.key::int=any(%s) and en.key=any(%s))
- select event_type{dg},entry,horizon_min,{metric('train')},{metric('oos')},min(finalized_at) first_at,max(finalized_at) last_at
- from x group by event_type{dg},entry,horizon_min"""
- cur=read(c,sql,(split,dev_end,list(HORIZONS),list(ENTRIES)))
- cols=[d.name for d in cur.description]
- return [dict(zip(cols,row)) for row in cur.fetchall()]
+ for event_type in events:
+  sql=f"""with x as(
+   select o.event_type,o.finalized_at{ds},fh.key::int horizon_min,en.key entry,en.value->>'side' side,
+    coalesce((en.value->>'filled')::boolean,false) filled,
+    case when coalesce((en.value->>'filled')::boolean,false) then nullif(en.value->>'net','')::double precision end net,
+    case when coalesce((en.value->>'filled')::boolean,false) then nullif(en.value->>'mfe','')::double precision end mfe,
+    case when coalesce((en.value->>'filled')::boolean,false) then nullif(en.value->>'mae','')::double precision end mae,
+    case when o.finalized_at<=%s then 'train' else 'oos' end bucket
+   from market_research_v8_outcomes o
+   cross join lateral jsonb_each(o.payload->'follow') fh
+   cross join lateral jsonb_each(fh.value->'entries') en
+   where o.event_type=%s and o.finalized_at<=%s and fh.key~'^[0-9]+$'
+     and fh.key::int=any(%s) and en.key=any(%s) and en.value->>'side' in ('LONG','SHORT'))
+  select event_type{dg},entry,side,horizon_min,{metric('train')},{metric('oos')},min(finalized_at) first_at,max(finalized_at) last_at
+  from x group by event_type{dg},entry,side,horizon_min"""
+  cur=read(c,sql,(split,event_type,dev_end,list(HORIZONS),list(ENTRIES)))
+  cols=[d.name for d in cur.description]
+  out.extend(dict(zip(cols,row)) for row in cur.fetchall())
+ return out
 
 def candidate(row,gname,dims):
- rule={'event_type':row['event_type']}; rule.update({d:row[d] for d in dims})
+ side=(row.get('side') or '').upper(); rule={'event_type':row['event_type'],'side':side}; rule.update({d:row[d] for d in dims})
  entry=row['entry']; hz=int(row['horizon_min'])
- sig=jd({'specificity':gname,'rule':rule,'entry':entry,'horizon_min':hz})
+ sig=jd({'specificity':gname,'rule':rule,'entry':entry,'side':side,'horizon_min':hz})
  cid='CORE-'+hashlib.sha1(sig.encode()).hexdigest()[:12].upper()
  tn,on=int(row['train_n'] or 0),int(row['oos_n'] or 0); tt,ot=int(row['train_total'] or 0),int(row['oos_total'] or 0)
  tw,ow=int(row['train_wins'] or 0),int(row['oos_wins'] or 0)
@@ -221,7 +245,7 @@ def candidate(row,gname,dims):
  m={'train':{'total':tt,'n':tn,'wins':tw,'win_pct':100*tw/tn if tn else 0,'fill_pct':100*tf,'avg_net_pct':f(row['train_avg']),'robust_avg_net_pct':tra,'median_net_pct':f(row['train_median']),'pf':tpf,'avg_mfe_pct':f(row['train_mfe']),'avg_mae_pct':f(row['train_mae'])},
     'oos':{'total':ot,'n':on,'wins':ow,'win_pct':100*ow/on if on else 0,'fill_pct':100*of,'avg_net_pct':f(row['oos_avg']),'robust_avg_net_pct':ora,'median_net_pct':omed,'pf':opf,'avg_mfe_pct':f(row['oos_mfe']),'avg_mae_pct':f(row['oos_mae'])},
     'observed_hours':span,'discovery_score':score,'gate_pass':not reasons,'gate_reasons':reasons}
- return {'candidate_id':cid,'rule_key':sig,'specificity':gname,'event_type':row['event_type'],'entry':entry,'horizon_min':hz,'family_key':family_of(row['event_type'],entry),'rule':rule,'metrics':m,'passed':not reasons,'score':score}
+ return {'candidate_id':cid,'rule_key':sig,'specificity':gname,'event_type':row['event_type'],'entry':entry,'horizon_min':hz,'family_key':family_of(row['event_type'],entry,side),'rule':rule,'metrics':m,'passed':not reasons,'score':score}
 
 def upsert(c,x,run_id):
  old=read(c,'select status,paper_start_at,paper_metrics,family_role,retired_at from core_discovery_candidates where candidate_id=%s',(x['candidate_id'],)).fetchone()
@@ -252,6 +276,8 @@ def window_metrics(c,cid,start,end=None):
  rule,entry,hz=row; wh=['o.event_type=%s','o.finalized_at>%s','fh.key=%s','en.key=%s']; args=[rule['event_type'],start,str(hz),entry]
  if end is not None:
   wh.append('o.finalized_at<=%s'); args.append(end)
+ if rule.get('side') in ('LONG','SHORT'):
+  wh.append("en.value->>'side'=%s"); args.append(rule['side'])
  for d in DIM:
   if d in rule: wh.append(DIM[d]+'=%s'); args.append(rule[d])
  sql=f"""with p as(select o.finalized_at,coalesce((en.value->>'filled')::boolean,false) filled,
@@ -356,14 +382,16 @@ def evaluate_holdout(c,run_id,epoch,holdout_start,holdout_end,current_hi):
  return out
 
 def seed_family_roles(c,run_id):
- families=[r[0] for r in read(c,"select distinct family_key from core_discovery_candidates where family_key is not null and retired_at is null").fetchall()]
+ families=[r[0] for r in read(c,"""select distinct family_key from core_discovery_candidates
+                                      where retired_at is null and (family_key like 'LONG|%' or family_key like 'SHORT|%')
+                                      order by family_key""").fetchall()]
  for fk in families:
-  all_rows=read(c,"""select candidate_id,event_type,entry,status,metrics,paper_metrics,family_role,retired_at
+  all_rows=read(c,"""select candidate_id,event_type,entry,status,metrics,paper_metrics,family_role,retired_at,rule
                      from core_discovery_candidates where family_key=%s and retired_at is null""",(fk,)).fetchall()
   if not all_rows:continue
   eligible=[r for r in all_rows if bool((r[4] or {}).get('gate_pass',False))]
   if not eligible:continue
-  event_type=eligible[0][1]; side='OPPOSITE' if eligible[0][2]=='opposite' else 'NATIVE'
+  event_type=eligible[0][1]; side=(eligible[0][8] or {}).get('side') or fk.split('|',1)[0]
   st=read(c,'select active_candidate_id from core_discovery_family_state where family_key=%s',(fk,)).fetchone()
   active=st[0] if st else None
   all_ids={r[0] for r in all_rows}
@@ -437,26 +465,61 @@ def main():
  run_id='DISC-'+uuid.uuid4().hex[:12].upper(); started=datetime.now(timezone.utc); errors=[]
  with conn() as c:
   init(c); lo,hi,source_n,dev_end,split,holdout_start,holdout_end,epoch,validation_state=source_window(c)
+  existing_assignments=int(read(c,"select count(*)::int from core_discovery_holdout_assignments where epoch_id=%s",(epoch,)).fetchone()[0] or 0)
+  initial_selection=existing_assignments==0
+
+  # A new development endpoint must be at least HOLDOUT_HOURS behind live data so future validation stays untouched.
+  eligible_dev_end=dev_end if initial_selection else max(dev_end,hi-timedelta(hours=HOLDOUT_HOURS))
+  last_full_dev=read(c,"""select max(nullif(config->>'discovery_dev_end','')::timestamptz)
+                           from core_discovery_runs
+                           where run_id<>%s and candidates_evaluated>0
+                             and jsonb_array_length(errors)=0
+                             and config->>'family_schema'=%s""",(run_id,FAMILY_SCHEMA)).fetchone()[0]
+  new_dev_h=((eligible_dev_end-last_full_dev).total_seconds()/3600) if last_full_dev else 999999.0
+
+  # Every 6h the cron still manages Holdout/Forward. Heavy Discovery only runs for a fresh epoch
+  # or after >= FULL_REFRESH_HOURS of newly eligible development data has accumulated.
+  background_refresh=(validation_state=='EVALUATED' and not initial_selection and new_dev_h>=FULL_REFRESH_HOURS)
+  run_full=initial_selection or background_refresh
+  discovery_dev_end=dev_end if initial_selection else eligible_dev_end
+  discovery_split=lo+(discovery_dev_end-lo)*TRAIN_FRAC
   cfg={'mode':'RESEARCH_ONLY_NO_ORDERS','raw_tables':'READ_ONLY_BY_CODE_GUARD','validation':'FROZEN_FUTURE_HOLDOUT',
-       'epoch':epoch,'dev_end_at':dev_end,'holdout_start_at':holdout_start,'holdout_end_at':holdout_end,'holdout_hours':HOLDOUT_HOURS,
+       'family_schema':FAMILY_SCHEMA,'epoch':epoch,'dev_end_at':dev_end,'discovery_dev_end':discovery_dev_end,
+       'holdout_start_at':holdout_start,'holdout_end_at':holdout_end,'holdout_hours':HOLDOUT_HOURS,
        'holdout_min_n':HOLDOUT_MIN_N,'train_frac':TRAIN_FRAC,'min_train':MIN_TRAIN,'min_oos':MIN_OOS,'clip_net_pct':CLIP,
        'min_train_avg':MIN_TRAIN_AVG,'min_oos_avg':MIN_OOS_AVG,'min_train_pf':MIN_TRAIN_PF,'min_oos_pf':MIN_OOS_PF,
        'min_fill':MIN_FILL,'min_observed_hours':MIN_OBSERVED_H,'family_standby':FAMILY_STANDBY,'retire_min_n':RETIRE_MIN_N,
        'retire_max_robust':RETIRE_MAX_ROBUST,'retire_max_pf':RETIRE_MAX_PF,'retire_max_median':RETIRE_MAX_MEDIAN,
-       'horizons':HORIZONS,'entries':ENTRIES,'groups':[g[0] for g in GROUPS]}
-  write(c,'insert into core_discovery_runs(run_id,started_at,source_min_at,source_max_at,source_outcomes,split_at,config) values(%s,%s,%s,%s,%s,%s,%s::jsonb)',(run_id,started,lo,hi,source_n,split,jd(cfg)))
+       'horizons':HORIZONS,'entries':ENTRIES,'groups':[g[0] for g in GROUPS],'full_refresh_hours':FULL_REFRESH_HOURS,
+       'run_full_discovery':run_full,'new_eligible_dev_hours':new_dev_h}
+  write(c,'insert into core_discovery_runs(run_id,started_at,source_min_at,source_max_at,source_outcomes,split_at,config) values(%s,%s,%s,%s,%s,%s,%s::jsonb)',(run_id,started,lo,hi,source_n,discovery_split,jd(cfg)))
+
+  tracked_ids={r[0] for r in read(c,"""select candidate_id from core_discovery_candidates
+                                      where family_role in ('ACTIVE','STANDBY') and retired_at is null""").fetchall()}
   allc=[]; evaluated=0
-  for g,dims in GROUPS:
-   try:
-    rows=aggregate(c,g,dims,split,dev_end); evaluated+=len(rows)
-    for r in rows:
-     x=candidate(r,g,dims)
-     if x['metrics']['train']['n']>=max(20,MIN_TRAIN//2) and x['metrics']['oos']['n']>=max(8,MIN_OOS//2):allc.append(x)
-   except Exception as e:errors.append({'group':g,'error':type(e).__name__+':'+str(e)[:240]})
-  passed=[x for x in allc if x['passed']]; ranked=sorted(allc,key=lambda x:x['score'],reverse=True); keep={x['candidate_id']:x for x in ranked[:MAX_SAVE]}
-  for x in passed:keep[x['candidate_id']]=x
+  if run_full:
+   for g,dims in GROUPS:
+    try:
+     rows=aggregate(c,g,dims,discovery_split,discovery_dev_end); evaluated+=len(rows)
+     for r in rows:
+      x=candidate(r,g,dims)
+      if x['metrics']['train']['n']>=max(20,MIN_TRAIN//2) and x['metrics']['oos']['n']>=max(8,MIN_OOS//2):allc.append(x)
+    except Exception as e:errors.append({'group':g,'error':type(e).__name__+':'+str(e)[:240]})
+  passed=[x for x in allc if x['passed']]
+  ranked=sorted(allc,key=lambda x:x['score'],reverse=True)
+
+  # Retain top candidates separately by direction, so SHORT cannot crowd LONG out of storage/ranking.
+  longs=[x for x in ranked if x['rule'].get('side')=='LONG']
+  shorts=[x for x in ranked if x['rule'].get('side')=='SHORT']
+  per_side=max(1,MAX_SAVE//2)
+  keep={x['candidate_id']:x for x in longs[:per_side]}
+  keep.update({x['candidate_id']:x for x in shorts[:per_side]})
+  for x in passed: keep[x['candidate_id']]=x
+
   saved=0
   for x in keep.values():
+   # Existing ACTIVE/STANDBY candidates stay frozen while their Holdout/Forward exam is running.
+   if background_refresh and x['candidate_id'] in tracked_ids: continue
    try:
     upsert(c,x,run_id)
     write(c,"""insert into core_discovery_candidate_history(run_id,candidate_id,status,rule,metrics,paper_metrics)
@@ -468,14 +531,14 @@ def main():
     try:reject(c,x)
     except Exception as e:errors.append({'reject':x['candidate_id'],'error':type(e).__name__+':'+str(e)[:240]})
 
-  try:seed_family_roles(c,run_id)
-  except Exception as e:errors.append({'family_seed':type(e).__name__+':'+str(e)[:240]})
+  if initial_selection:
+   try:seed_family_roles(c,run_id)
+   except Exception as e:errors.append({'family_seed':type(e).__name__+':'+str(e)[:240]})
   try:assigned=ensure_holdout_assignments(c,run_id,epoch)
   except Exception as e:assigned=0; errors.append({'holdout_assign':type(e).__name__+':'+str(e)[:240]})
   try:holdout_result=evaluate_holdout(c,run_id,epoch,holdout_start,holdout_end,hi)
   except Exception as e:holdout_result={'state':'ERROR'}; errors.append({'holdout_eval':type(e).__name__+':'+str(e)[:240]})
 
-  # Only ACTIVE cores with a clean forward_start_at may consume forward data. Standbys never peek at future data.
   ids=[r[0] for r in read(c,"""select candidate_id from core_discovery_candidates
                                where family_role='ACTIVE' and retired_at is null and forward_start_at is not null
                                order by family_key""").fetchall()]
@@ -494,13 +557,17 @@ def main():
   write(c,'update core_discovery_runs set finished_at=now(),candidates_evaluated=%s,candidates_saved=%s,qualified=%s,paper_collecting=%s,errors=%s::jsonb where run_id=%s',
         (evaluated,saved,len(passed),int(counts.get('PAPER_COLLECTING',0)),jd(errors),run_id))
   top=read(c,"""select candidate_id,family_key,family_role,family_rank,specificity,event_type,entry,horizon_min,status,
-                     holdout_status,holdout_metrics,forward_start_at,paper_metrics,metrics->'oos'->>'n',
+                     holdout_status,holdout_metrics,forward_start_at,paper_metrics,rule->>'side' as side,metrics->'oos'->>'n',
                      metrics->'oos'->>'robust_avg_net_pct',metrics->'oos'->>'pf'
               from core_discovery_candidates where family_role in ('ACTIVE','STANDBY') and retired_at is null
-              order by family_key,family_rank limit 50""").fetchall()
+              order by family_key,family_rank limit 100""").fetchall()
   print('DISCOVERY_DONE '+jd({'run_id':run_id,'source_outcomes':source_n,'source_min_at':lo.isoformat(),'source_max_at':hi.isoformat(),
-   'dev_end_at':dev_end.isoformat(),'split_at':split.isoformat(),'epoch':epoch,'validation_state':validation_state,
+   'dev_end_at':dev_end.isoformat(),'discovery_dev_end':discovery_dev_end.isoformat(),'split_at':discovery_split.isoformat(),
+   'epoch':epoch,'validation_state':validation_state,'family_schema':FAMILY_SCHEMA,
    'holdout':{'start':holdout_start.isoformat(),'end':holdout_end.isoformat(),'assigned':assigned,'result':holdout_result},
-   'evaluated':evaluated,'saved':saved,'qualified':len(passed),'status_counts':counts,'role_counts':roles,
-   'families':{'total':int(fam[0] or 0),'active':int(fam[1] or 0)},'family_result':family_result,'errors':errors[:10],'tracked':top}),flush=True)
+   'run_full_discovery':run_full,'new_eligible_dev_hours':new_dev_h,'evaluated':evaluated,'saved':saved,'qualified':len(passed),
+   'qualified_long':sum(1 for x in passed if x['rule'].get('side')=='LONG'),
+   'qualified_short':sum(1 for x in passed if x['rule'].get('side')=='SHORT'),
+   'status_counts':counts,'role_counts':roles,'families':{'total':int(fam[0] or 0),'active':int(fam[1] or 0)},
+   'family_result':family_result,'errors':errors[:10],'tracked':top}),flush=True)
 if __name__=='__main__':main()
