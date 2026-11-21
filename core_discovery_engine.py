@@ -339,8 +339,12 @@ def promote_replacement(c,run_id,fk,event_type,old,reason):
                  order by case when family_role='STANDBY' then 0 else 1 end,
                           (metrics->>'discovery_score')::double precision desc nulls last limit 1""",(fk,old)).fetchone()
  active=repl[0] if repl else None
- write(c,"""update core_discovery_family_state set active_candidate_id=%s,active_since=case when %s is null then null else now() end,
-           last_switch_at=now(),switch_count=switch_count+1,updated_at=now() where family_key=%s""",(active,active,fk))
+ if active:
+  write(c,"""update core_discovery_family_state set active_candidate_id=%s,active_since=now(),
+           last_switch_at=now(),switch_count=switch_count+1,updated_at=now() where family_key=%s""",(active,fk))
+ else:
+  write(c,"""update core_discovery_family_state set active_candidate_id=null,active_since=null,
+           last_switch_at=now(),switch_count=switch_count+1,updated_at=now() where family_key=%s""",(fk,))
  if active:
   write(c,"""update core_discovery_candidates set family_role='ACTIVE',family_rank=1,failure_streak=0,
              forward_start_at=now(),paper_metrics=null,holdout_status=coalesce(holdout_status,'SKIPPED_REPLACEMENT'),updated_at=now() where candidate_id=%s""",(active,))
