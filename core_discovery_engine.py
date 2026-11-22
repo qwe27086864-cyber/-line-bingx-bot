@@ -151,6 +151,16 @@ def source_window(c):
  # This creates a fresh future window; it never reuses the old holdout as the new test set.
  if state=='EVALUATED' and lock_cfg.get('family_schema')!=FAMILY_SCHEMA:
   return create_epoch(hi,'MIGRATE_TO_SIDE_V2')
+
+ # Repair guard for the first SIDE_V2 attempt: the previous build read `side` from the
+ # follow-result object (which has no side field), so it produced zero SIDE_V2 candidates.
+ # If that empty migration epoch is still collecting and has no assignments/candidates,
+ # start exactly one fresh epoch from the newest outcome so its 24h Holdout is fully clean.
+ if state=='COLLECTING' and lock_cfg.get('family_schema')==FAMILY_SCHEMA and lock_cfg.get('reason')=='MIGRATE_TO_SIDE_V2':
+  assigned=int(read(c,"select count(*)::int from core_discovery_holdout_assignments where epoch_id=%s",(epoch,)).fetchone()[0] or 0)
+  v2=int(read(c,"select count(*)::int from core_discovery_candidates where retired_at is null and family_key ~ '^(LONG|SHORT)\\|'").fetchone()[0] or 0)
+  if assigned==0 and v2==0:
+   return create_epoch(hi,'REPAIR_SIDE_V2_SIDE_SOURCE')
  return dev_start,hi,int(n),dev_end,split,holdout_start,holdout_end,epoch,state
 
 def metric(prefix):
@@ -202,7 +212,8 @@ def aggregate(c,gname,dims,split,dev_end):
  ds=''.join(f', {DIM[d]} as {d}' for d in dims); dg=''.join(f', {d}' for d in dims)
  for event_type in events:
   sql=f"""with x as(
-   select o.event_type,o.finalized_at{ds},fh.key::int horizon_min,en.key entry,en.value->>'side' side,
+   select o.event_type,o.finalized_at{ds},fh.key::int horizon_min,en.key entry,
+    o.payload->'entries'->en.key->>'side' side,
     coalesce((en.value->>'filled')::boolean,false) filled,
     case when coalesce((en.value->>'filled')::boolean,false) then nullif(en.value->>'net','')::double precision end net,
     case when coalesce((en.value->>'filled')::boolean,false) then nullif(en.value->>'mfe','')::double precision end mfe,
@@ -212,7 +223,8 @@ def aggregate(c,gname,dims,split,dev_end):
    cross join lateral jsonb_each(o.payload->'follow') fh
    cross join lateral jsonb_each(fh.value->'entries') en
    where o.event_type=%s and o.finalized_at<=%s and fh.key~'^[0-9]+$'
-     and fh.key::int=any(%s) and en.key=any(%s) and en.value->>'side' in ('LONG','SHORT'))
+     and fh.key::int=any(%s) and en.key=any(%s)
+     and o.payload->'entries'->en.key->>'side' in ('LONG','SHORT'))
   select event_type{dg},entry,side,horizon_min,{metric('train')},{metric('oos')},min(finalized_at) first_at,max(finalized_at) last_at
   from x group by event_type{dg},entry,side,horizon_min"""
   cur=read(c,sql,(split,event_type,dev_end,list(HORIZONS),list(ENTRIES)))
@@ -387,7 +399,7 @@ def evaluate_holdout(c,run_id,epoch,holdout_start,holdout_end,current_hi):
 
 def seed_family_roles(c,run_id):
  families=[r[0] for r in read(c,"""select distinct family_key from core_discovery_candidates
-                                      where retired_at is null and (family_key like 'LONG|%' or family_key like 'SHORT|%')
+                                      where retired_at is null and family_key ~ '^(LONG|SHORT)\\|'
                                       order by family_key""").fetchall()]
  for fk in families:
   all_rows=read(c,"""select candidate_id,event_type,entry,status,metrics,paper_metrics,family_role,retired_at,rule
