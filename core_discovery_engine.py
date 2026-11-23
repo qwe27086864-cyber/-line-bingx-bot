@@ -368,9 +368,14 @@ def evaluate_holdout(c,run_id,epoch,holdout_start,holdout_end,current_hi):
  if current_hi<holdout_end:
   n=read(c,"select count(*)::int from core_discovery_holdout_assignments where epoch_id=%s and status='COLLECTING'",(epoch,)).fetchone()[0]
   return {'state':'COLLECTING','pending':int(n or 0),'passed':0,'failed':0,'neutral':0,'insufficient':0,'switches':0}
+ lock_reason=read(c,"select config->>'reason' from core_discovery_validation_lock where epoch_id=%s",(epoch,)).fetchone()
+ repair_bad_side=bool(lock_reason and lock_reason[0]=='REPAIR_SIDE_V2_SIDE_SOURCE')
  rows=read(c,"""select a.family_key,a.candidate_id,f.event_type
                  from core_discovery_holdout_assignments a join core_discovery_family_state f using(family_key)
-                 where a.epoch_id=%s and a.status='COLLECTING' order by a.family_key""",(epoch,)).fetchall()
+                 where a.epoch_id=%s
+                   and (a.status='COLLECTING'
+                        or (%s and a.status='INSUFFICIENT' and coalesce((a.metrics->>'n')::int,0)=0))
+                 order by a.family_key""",(epoch,repair_bad_side)).fetchall()
  out={'state':'EVALUATING','pending':len(rows),'passed':0,'failed':0,'neutral':0,'insufficient':0,'switches':0}
  for fk,cid,event_type in rows:
   pm=window_metrics(c,cid,holdout_start,holdout_end); verdict=holdout_verdict(pm or {})
