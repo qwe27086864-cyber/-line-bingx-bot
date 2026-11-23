@@ -289,7 +289,7 @@ def window_metrics(c,cid,start,end=None):
  if end is not None:
   wh.append('o.finalized_at<=%s'); args.append(end)
  if rule.get('side') in ('LONG','SHORT'):
-  wh.append("en.value->>'side'=%s"); args.append(rule['side'])
+  wh.append("o.payload->'entries'->en.key->>'side'=%s"); args.append(rule['side'])
  for d in DIM:
   if d in rule: wh.append(DIM[d]+'=%s'); args.append(rule[d])
  sql=f"""with p as(select o.finalized_at,coalesce((en.value->>'filled')::boolean,false) filled,
