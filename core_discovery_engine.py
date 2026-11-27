@@ -112,7 +112,15 @@ def init(c):
   """create table if not exists core_discovery_holdout_assignments(
    epoch_id text not null,family_key text not null,candidate_id text not null,assigned_at timestamptz not null default now(),
    status text not null default 'COLLECTING',metrics jsonb,checked_at timestamptz,
-   primary key(epoch_id,family_key))"""
+   primary key(epoch_id,family_key))""",
+  """create table if not exists core_discovery_shadow_paper(
+   candidate_id text primary key,family_key text not null,
+   shadow_start_at timestamptz not null default now(),metrics jsonb,
+   shadow_status text not null default 'SHADOW_COLLECTING',
+   last_role text,last_run_id text,created_at timestamptz not null default now(),
+   updated_at timestamptz not null default now())""",
+  """create index if not exists core_discovery_shadow_paper_family_idx
+   on core_discovery_shadow_paper(family_key,shadow_status,updated_at desc)"""
  ]:
   write(c,sql)
 
@@ -321,6 +329,45 @@ def paper(c,cid):
  write(c,'update core_discovery_candidates set paper_metrics=%s::jsonb,status=%s,updated_at=now() where candidate_id=%s',(jd(pm),status,cid))
  return status,pm
 
+def shadow_standbys(c,run_id):
+ # Independent counterfactual Forward Paper for current STANDBY candidates.
+ # This table is deliberately isolated: it never writes paper_metrics, forward_start_at,
+ # Holdout fields, raw market research tables, family roles, orders, or live-trading state.
+ # Each candidate starts at its first shadow_start_at; data before that timestamp is never backfilled.
+ rows=read(c,"""select candidate_id,family_key from core_discovery_candidates
+                 where family_role='STANDBY' and retired_at is null
+                 order by family_key,family_rank,candidate_id""").fetchall()
+ out={'tracked':0,'started':0,'updated':0,'shadow_pass':0,'shadow_live_ready':0}
+ for cid,fk in rows:
+  sp=read(c,'select shadow_start_at from core_discovery_shadow_paper where candidate_id=%s',(cid,)).fetchone()
+  if not sp:
+   # Outcomes are finalized up to 240 minutes after their original signal.
+   # Start after that warm-up so no pre-activation signal can leak into Shadow Forward metrics.
+   clean_start=datetime.now(timezone.utc)+timedelta(minutes=max(HORIZONS))
+   sp=write(c,"""insert into core_discovery_shadow_paper(candidate_id,family_key,shadow_start_at,last_role,last_run_id)
+                  values(%s,%s,%s,'STANDBY',%s)
+                  on conflict(candidate_id) do nothing
+                  returning shadow_start_at""",(cid,fk,clean_start,run_id)).fetchone()
+   if sp: out['started']+=1
+   else: sp=read(c,'select shadow_start_at from core_discovery_shadow_paper where candidate_id=%s',(cid,)).fetchone()
+  if not sp: continue
+  start=sp[0]; pm=window_metrics(c,cid,start)
+  if pm is None: continue
+  pm['shadow_start_at']=start.isoformat()
+  n=int(pm.get('n') or 0); span=f(pm.get('observed_hours'))
+  rav=f(pm.get('robust_avg_net_pct')); ppf=f(pm.get('pf'))
+  shadow_status='SHADOW_COLLECTING'
+  if n>=PAPER_PASS_N and rav>0 and ppf>=1.10: shadow_status='SHADOW_PASS'
+  if n>=LIVE_N and rav>=MIN_OOS_AVG and ppf>=1.25 and span>=LIVE_MIN_SPAN_H: shadow_status='SHADOW_LIVE_READY'
+  write(c,"""update core_discovery_shadow_paper
+             set family_key=%s,metrics=%s::jsonb,shadow_status=%s,last_role='STANDBY',
+                 last_run_id=%s,updated_at=now()
+             where candidate_id=%s""",(fk,jd(pm),shadow_status,run_id,cid))
+  out['tracked']+=1; out['updated']+=1
+  if shadow_status in ('SHADOW_PASS','SHADOW_LIVE_READY'): out['shadow_pass']+=1
+  if shadow_status=='SHADOW_LIVE_READY': out['shadow_live_ready']+=1
+ return out
+
 def ensure_holdout_assignments(c,run_id,epoch):
  rows=read(c,"""select f.family_key,f.event_type,f.active_candidate_id
                  from core_discovery_family_state f where f.active_candidate_id is not null order by f.family_key""").fetchall()
@@ -512,7 +559,7 @@ def main():
        'min_fill':MIN_FILL,'min_observed_hours':MIN_OBSERVED_H,'family_standby':FAMILY_STANDBY,'retire_min_n':RETIRE_MIN_N,
        'retire_max_robust':RETIRE_MAX_ROBUST,'retire_max_pf':RETIRE_MAX_PF,'retire_max_median':RETIRE_MAX_MEDIAN,
        'horizons':HORIZONS,'entries':ENTRIES,'groups':[g[0] for g in GROUPS],'full_refresh_hours':FULL_REFRESH_HOURS,
-       'run_full_discovery':run_full,'new_eligible_dev_hours':new_dev_h}
+       'run_full_discovery':run_full,'new_eligible_dev_hours':new_dev_h,'standby_shadow_paper':True}
   write(c,'insert into core_discovery_runs(run_id,started_at,source_min_at,source_max_at,source_outcomes,split_at,config) values(%s,%s,%s,%s,%s,%s,%s::jsonb)',(run_id,started,lo,hi,source_n,discovery_split,jd(cfg)))
 
   tracked_ids={r[0] for r in read(c,"""select candidate_id from core_discovery_candidates
@@ -572,6 +619,12 @@ def main():
    try:family_result=manage_families(c,run_id)
    except Exception as e:errors.append({'family_manage':type(e).__name__+':'+str(e)[:240]})
 
+  # Run Shadow Paper after family management so this cycle's final STANDBY roster
+  # starts/updates immediately. Shadow results never affect family selection or formal status.
+  shadow_result={'tracked':0,'started':0,'updated':0,'shadow_pass':0,'shadow_live_ready':0}
+  try:shadow_result=shadow_standbys(c,run_id)
+  except Exception as e:errors.append({'shadow_standbys':type(e).__name__+':'+str(e)[:240]})
+
   counts=dict(read(c,'select status,count(*)::int from core_discovery_candidates group by status').fetchall())
   roles=dict(read(c,"select coalesce(family_role,'UNTRACKED'),count(*)::int from core_discovery_candidates group by coalesce(family_role,'UNTRACKED')").fetchall())
   fam=read(c,"select count(*)::int,count(*) filter(where active_candidate_id is not null)::int from core_discovery_family_state").fetchone()
@@ -590,5 +643,5 @@ def main():
    'qualified_long':sum(1 for x in passed if x['rule'].get('side')=='LONG'),
    'qualified_short':sum(1 for x in passed if x['rule'].get('side')=='SHORT'),
    'status_counts':counts,'role_counts':roles,'families':{'total':int(fam[0] or 0),'active':int(fam[1] or 0)},
-   'family_result':family_result,'errors':errors[:10],'tracked':top}),flush=True)
+   'family_result':family_result,'shadow':shadow_result,'errors':errors[:10],'tracked':top}),flush=True)
 if __name__=='__main__':main()
