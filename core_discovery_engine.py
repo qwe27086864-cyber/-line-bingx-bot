@@ -119,8 +119,22 @@ def init(c):
    shadow_status text not null default 'SHADOW_COLLECTING',
    last_role text,last_run_id text,created_at timestamptz not null default now(),
    updated_at timestamptz not null default now())""",
+  """alter table core_discovery_shadow_paper add column if not exists session_id bigint""",
   """create index if not exists core_discovery_shadow_paper_family_idx
-   on core_discovery_shadow_paper(family_key,shadow_status,updated_at desc)"""
+   on core_discovery_shadow_paper(family_key,shadow_status,updated_at desc)""",
+  """create table if not exists core_discovery_shadow_sessions(
+   session_id bigserial primary key,candidate_id text not null,family_key text not null,
+   shadow_start_at timestamptz not null,shadow_end_at timestamptz,
+   session_status text not null default 'ACTIVE',metrics jsonb,
+   shadow_status text not null default 'SHADOW_COLLECTING',
+   start_run_id text,last_run_id text,created_at timestamptz not null default now(),
+   updated_at timestamptz not null default now())""",
+  """create unique index if not exists core_discovery_shadow_sessions_one_active_idx
+   on core_discovery_shadow_sessions(candidate_id) where session_status='ACTIVE'""",
+  """create index if not exists core_discovery_shadow_sessions_history_idx
+   on core_discovery_shadow_sessions(candidate_id,shadow_start_at desc)""",
+  """create index if not exists core_discovery_shadow_sessions_state_idx
+   on core_discovery_shadow_sessions(session_status,updated_at desc)"""
  ]:
   write(c,sql)
 
@@ -316,6 +330,45 @@ def window_metrics(c,cid,start,end=None):
          'window_start_at':start.isoformat(),'window_end_at':end.isoformat() if end else None,'observed_hours':span,
          'first_outcome_at':first_at.isoformat() if first_at else None,'last_outcome_at':last_at.isoformat() if last_at else None}
 
+def shadow_window_metrics(c,cid,start,end=None):
+ # Shadow uses the actual decision/signal timestamp, not finalized_at.
+ # This prevents pre-session signals that finish later from leaking into Forward results.
+ row=read(c,'select rule,entry,horizon_min from core_discovery_candidates where candidate_id=%s',(cid,)).fetchone()
+ if not row:return None
+ rule,entry,hz=row
+ signal_at="coalesce(nullif(o.payload->>'decision_time','')::timestamptz,nullif(o.payload->>'time','')::timestamptz,o.finalized_at)"
+ wh=['o.event_type=%s',signal_at+'>%s','fh.key=%s','en.key=%s']; args=[rule['event_type'],start,str(hz),entry]
+ if end is not None:
+  wh.append(signal_at+'<=%s'); args.append(end)
+ if rule.get('side') in ('LONG','SHORT'):
+  wh.append("o.payload->'entries'->en.key->>'side'=%s"); args.append(rule['side'])
+ for d in DIM:
+  if d in rule: wh.append(DIM[d]+'=%s'); args.append(rule[d])
+ sql=f"""with p as(select {signal_at} signal_at,o.finalized_at,coalesce((en.value->>'filled')::boolean,false) filled,
+ case when coalesce((en.value->>'filled')::boolean,false) then nullif(en.value->>'net','')::double precision end net
+ from market_research_v8_outcomes o cross join lateral jsonb_each(o.payload->'follow') fh cross join lateral jsonb_each(fh.value->'entries') en where {' and '.join(wh)})
+ select count(*)::int,count(*) filter(where filled)::int,count(*) filter(where filled and net>0)::int,
+ avg(net) filter(where filled),avg(greatest(-%s,least(%s,net))) filter(where filled),
+ percentile_cont(.5) within group(order by net) filter(where filled),
+ sum(net) filter(where filled and net>0),abs(sum(net) filter(where filled and net<0)),
+ min(signal_at) filter(where filled),max(signal_at) filter(where filled),max(finalized_at) filter(where filled) from p"""
+ total,n,wins,av,rav,med,gp,gl,first_at,last_at,last_finalized=read(c,sql,tuple(args+[CLIP,CLIP])).fetchone()
+ total=int(total or 0); n=int(n or 0); wins=int(wins or 0)
+ span=((last_at-first_at).total_seconds()/3600) if first_at and last_at else 0.0
+ return {'total':total,'n':n,'wins':wins,'win_pct':100*wins/n if n else 0,'fill_pct':100*n/total if total else 0,
+         'avg_net_pct':f(av),'robust_avg_net_pct':f(rav),'median_net_pct':f(med),'pf':pf(gp,gl),
+         'window_start_at':start.isoformat(),'window_end_at':end.isoformat() if end else None,'observed_hours':span,
+         'first_outcome_at':first_at.isoformat() if first_at else None,'last_outcome_at':last_at.isoformat() if last_at else None,
+         'last_finalized_at':last_finalized.isoformat() if last_finalized else None,'time_basis':'decision_time'}
+
+def shadow_grade(pm):
+ n=int((pm or {}).get('n') or 0); span=f((pm or {}).get('observed_hours'))
+ rav=f((pm or {}).get('robust_avg_net_pct')); ppf=f((pm or {}).get('pf'))
+ status='SHADOW_COLLECTING'
+ if n>=PAPER_PASS_N and rav>0 and ppf>=1.10: status='SHADOW_PASS'
+ if n>=LIVE_N and rav>=MIN_OOS_AVG and ppf>=1.25 and span>=LIVE_MIN_SPAN_H: status='SHADOW_LIVE_READY'
+ return status
+
 def paper(c,cid):
  row=read(c,'select metrics,family_role,retired_at,forward_start_at,holdout_status from core_discovery_candidates where candidate_id=%s',(cid,)).fetchone()
  if not row or row[2] is not None or row[1]!='ACTIVE' or not row[3]:return None
@@ -330,39 +383,76 @@ def paper(c,cid):
  return status,pm
 
 def shadow_standbys(c,run_id):
- # Independent counterfactual Forward Paper for current STANDBY candidates.
- # This table is deliberately isolated: it never writes paper_metrics, forward_start_at,
- # Holdout fields, raw market research tables, family roles, orders, or live-trading state.
- # Each candidate starts at its first shadow_start_at; data before that timestamp is never backfilled.
+ # Dynamic STANDBY Shadow sessions. Each entry into STANDBY opens a fresh session;
+ # leaving STANDBY closes that session without deleting history. Shadow never writes
+ # formal paper_metrics, Holdout/Forward fields, family roles, raw research tables or orders.
+ now=datetime.now(timezone.utc)
  rows=read(c,"""select candidate_id,family_key from core_discovery_candidates
                  where family_role='STANDBY' and retired_at is null
                  order by family_key,family_rank,candidate_id""").fetchall()
- out={'tracked':0,'started':0,'updated':0,'shadow_pass':0,'shadow_live_ready':0}
+ current={cid:fk for cid,fk in rows}
+ out={'tracked':0,'started':0,'closing':0,'closed':0,'updated':0,'shadow_pass':0,'shadow_live_ready':0}
+
+ # 1) A candidate that is no longer STANDBY stops accepting new signal-time events.
+ active_sessions=read(c,"""select session_id,candidate_id,family_key,shadow_start_at
+                            from core_discovery_shadow_sessions
+                            where session_status='ACTIVE' order by session_id""").fetchall()
+ for sid,cid,fk,start in active_sessions:
+  if cid in current: continue
+  write(c,"""update core_discovery_shadow_sessions
+             set shadow_end_at=%s,session_status='CLOSING',last_run_id=%s,updated_at=now()
+             where session_id=%s and session_status='ACTIVE'""",(now,run_id,sid))
+  write(c,"""update core_discovery_shadow_paper set last_role='NOT_STANDBY',last_run_id=%s,updated_at=now()
+             where candidate_id=%s""",(run_id,cid))
+  out['closing']+=1
+
+ # 2) Closed sessions remain CLOSING for one max horizon so all already-open outcomes can finalize.
+ closing=read(c,"""select session_id,candidate_id,family_key,shadow_start_at,shadow_end_at
+                    from core_discovery_shadow_sessions
+                    where session_status='CLOSING' order by session_id""").fetchall()
+ for sid,cid,fk,start,stop in closing:
+  pm=shadow_window_metrics(c,cid,start,stop)
+  if pm is not None:
+   pm['shadow_start_at']=start.isoformat(); pm['shadow_end_at']=stop.isoformat(); pm['session_id']=sid
+   ss=shadow_grade(pm)
+   write(c,"""update core_discovery_shadow_sessions
+              set metrics=%s::jsonb,shadow_status=%s,last_run_id=%s,updated_at=now() where session_id=%s""",
+         (jd(pm),ss,run_id,sid))
+  if now>=stop+timedelta(minutes=max(HORIZONS)+10):
+   write(c,"""update core_discovery_shadow_sessions set session_status='CLOSED',last_run_id=%s,updated_at=now()
+              where session_id=%s and session_status='CLOSING'""",(run_id,sid))
+   out['closed']+=1
+
+ # 3) Current STANDBYs each have exactly one ACTIVE session. A re-entry creates a new one.
  for cid,fk in rows:
-  sp=read(c,'select shadow_start_at from core_discovery_shadow_paper where candidate_id=%s',(cid,)).fetchone()
-  if not sp:
-   # Outcomes are finalized up to 240 minutes after their original signal.
-   # Start after that warm-up so no pre-activation signal can leak into Shadow Forward metrics.
-   clean_start=datetime.now(timezone.utc)+timedelta(minutes=max(HORIZONS))
-   sp=write(c,"""insert into core_discovery_shadow_paper(candidate_id,family_key,shadow_start_at,last_role,last_run_id)
-                  values(%s,%s,%s,'STANDBY',%s)
-                  on conflict(candidate_id) do nothing
-                  returning shadow_start_at""",(cid,fk,clean_start,run_id)).fetchone()
-   if sp: out['started']+=1
-   else: sp=read(c,'select shadow_start_at from core_discovery_shadow_paper where candidate_id=%s',(cid,)).fetchone()
-  if not sp: continue
-  start=sp[0]; pm=window_metrics(c,cid,start)
+  sess=read(c,"""select session_id,shadow_start_at from core_discovery_shadow_sessions
+                  where candidate_id=%s and session_status='ACTIVE' order by session_id desc limit 1""",(cid,)).fetchone()
+  if not sess:
+   # Migration: the first session for the 22 already-enabled candidates starts from the
+   # original Shadow activation timestamp. Future re-entries always start at 'now'.
+   any_old=read(c,'select 1 from core_discovery_shadow_sessions where candidate_id=%s limit 1',(cid,)).fetchone()
+   legacy=read(c,'select created_at from core_discovery_shadow_paper where candidate_id=%s',(cid,)).fetchone()
+   start=(legacy[0] if legacy and not any_old else now)
+   sess=write(c,"""insert into core_discovery_shadow_sessions
+                    (candidate_id,family_key,shadow_start_at,session_status,shadow_status,start_run_id,last_run_id)
+                    values(%s,%s,%s,'ACTIVE','SHADOW_COLLECTING',%s,%s)
+                    returning session_id,shadow_start_at""",(cid,fk,start,run_id,run_id)).fetchone()
+   out['started']+=1
+  sid,start=sess
+  pm=shadow_window_metrics(c,cid,start)
   if pm is None: continue
-  pm['shadow_start_at']=start.isoformat()
-  n=int(pm.get('n') or 0); span=f(pm.get('observed_hours'))
-  rav=f(pm.get('robust_avg_net_pct')); ppf=f(pm.get('pf'))
-  shadow_status='SHADOW_COLLECTING'
-  if n>=PAPER_PASS_N and rav>0 and ppf>=1.10: shadow_status='SHADOW_PASS'
-  if n>=LIVE_N and rav>=MIN_OOS_AVG and ppf>=1.25 and span>=LIVE_MIN_SPAN_H: shadow_status='SHADOW_LIVE_READY'
-  write(c,"""update core_discovery_shadow_paper
-             set family_key=%s,metrics=%s::jsonb,shadow_status=%s,last_role='STANDBY',
-                 last_run_id=%s,updated_at=now()
-             where candidate_id=%s""",(fk,jd(pm),shadow_status,run_id,cid))
+  pm['shadow_start_at']=start.isoformat(); pm['session_id']=sid
+  shadow_status=shadow_grade(pm)
+  write(c,"""update core_discovery_shadow_sessions
+             set family_key=%s,metrics=%s::jsonb,shadow_status=%s,last_run_id=%s,updated_at=now()
+             where session_id=%s and session_status='ACTIVE'""",(fk,jd(pm),shadow_status,run_id,sid))
+  write(c,"""insert into core_discovery_shadow_paper
+             (candidate_id,family_key,shadow_start_at,metrics,shadow_status,last_role,last_run_id,session_id)
+             values(%s,%s,%s,%s::jsonb,%s,'STANDBY',%s,%s)
+             on conflict(candidate_id) do update set family_key=excluded.family_key,
+             shadow_start_at=excluded.shadow_start_at,metrics=excluded.metrics,shadow_status=excluded.shadow_status,
+             last_role='STANDBY',last_run_id=excluded.last_run_id,session_id=excluded.session_id,updated_at=now()""",
+        (cid,fk,start,jd(pm),shadow_status,run_id,sid))
   out['tracked']+=1; out['updated']+=1
   if shadow_status in ('SHADOW_PASS','SHADOW_LIVE_READY'): out['shadow_pass']+=1
   if shadow_status=='SHADOW_LIVE_READY': out['shadow_live_ready']+=1
@@ -559,7 +649,8 @@ def main():
        'min_fill':MIN_FILL,'min_observed_hours':MIN_OBSERVED_H,'family_standby':FAMILY_STANDBY,'retire_min_n':RETIRE_MIN_N,
        'retire_max_robust':RETIRE_MAX_ROBUST,'retire_max_pf':RETIRE_MAX_PF,'retire_max_median':RETIRE_MAX_MEDIAN,
        'horizons':HORIZONS,'entries':ENTRIES,'groups':[g[0] for g in GROUPS],'full_refresh_hours':FULL_REFRESH_HOURS,
-       'run_full_discovery':run_full,'new_eligible_dev_hours':new_dev_h,'standby_shadow_paper':True}
+       'run_full_discovery':run_full,'new_eligible_dev_hours':new_dev_h,'standby_shadow_paper':True,
+       'standby_shadow_sessions':True,'shadow_time_basis':'decision_time'}
   write(c,'insert into core_discovery_runs(run_id,started_at,source_min_at,source_max_at,source_outcomes,split_at,config) values(%s,%s,%s,%s,%s,%s,%s::jsonb)',(run_id,started,lo,hi,source_n,discovery_split,jd(cfg)))
 
   tracked_ids={r[0] for r in read(c,"""select candidate_id from core_discovery_candidates
