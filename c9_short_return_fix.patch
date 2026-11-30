@@ -1,0 +1,42 @@
+*** Begin Patch
+*** Update File: core_discovery_engine.py
+@@
+ GROUPS=[
+  ('COARSE',()),('MOD_TREND',('trend',)),('MOD_VOLUME',('volume',)),('MOD_SPREAD',('spread',)),
+  ('MOD_REGIME',('regime',)),('MOD_ATR',('atr',)),('MOD_SESSION',('session',)),
+  ('PAIR_TREND_REGIME',('trend','regime')),('PAIR_TREND_ATR',('trend','atr')),
+  ('PAIR_ATR_SESSION',('atr','session')),('PAIR_REGIME_SESSION',('regime','session')),
+  ('PAIR_VOLUME_SPREAD',('volume','spread')),
+  ('FINE',('trend','volume','spread','regime','atr','session'))]
++
++# Normalize legacy SHORT paper returns without mutating raw market_research_v8_* data.
++# Legacy recorder used entry/current-1 for SHORT; linear-notional SHORT return is
++# (entry-current)/entry. Costs are removed, gross is transformed, then costs re-applied.
++def normalized_entry_metric(field):
++ raw=f"nullif(en.value->>'{field}','')::double precision"
++ side="o.payload->'entries'->en.key->>'side'"
++ model="coalesce(o.payload->>'return_model','LEGACY_RECIPROCAL_SHORT')"
++ fee="coalesce(nullif(o.payload->'cost_model'->>'fee_per_side_pct','')::double precision,0.05)*2.0"
++ slip="coalesce(nullif(o.payload->'features'->'book'->>'slip_sell_100','')::double precision,0.0)"
++ cost=f"({fee}+{slip})"
++ old_gross=f"({raw}+{cost})"
++ return (
++  f"case when {side}='SHORT' and {model}<>'LINEAR_NOTIONAL_V2' and {raw} is not null "
++  f"then case when (100.0+{old_gross})>0 "
++  f"then 100.0*{old_gross}/(100.0+{old_gross})-{cost} else null end "
++  f"else {raw} end"
++ )
+@@
+-    case when coalesce((en.value->>'filled')::boolean,false) then nullif(en.value->>'net','')::double precision end net,
+-    case when coalesce((en.value->>'filled')::boolean,false) then nullif(en.value->>'mfe','')::double precision end mfe,
+-    case when coalesce((en.value->>'filled')::boolean,false) then nullif(en.value->>'mae','')::double precision end mae,
++    case when coalesce((en.value->>'filled')::boolean,false) then {normalized_entry_metric('net')} end net,
++    case when coalesce((en.value->>'filled')::boolean,false) then {normalized_entry_metric('mfe')} end mfe,
++    case when coalesce((en.value->>'filled')::boolean,false) then {normalized_entry_metric('mae')} end mae,
+@@
+- case when coalesce((en.value->>'filled')::boolean,false) then nullif(en.value->>'net','')::double precision end net
++ case when coalesce((en.value->>'filled')::boolean,false) then {normalized_entry_metric('net')} end net
+@@
+- case when coalesce((en.value->>'filled')::boolean,false) then nullif(en.value->>'net','')::double precision end net
++ case when coalesce((en.value->>'filled')::boolean,false) then {normalized_entry_metric('net')} end net
+*** End Patch
