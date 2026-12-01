@@ -25,6 +25,12 @@ def replace_function(src, name, replacement, next_name):
 
 def patch_core_v3(src):
     src = v2.patch_core(src)
+    src = replace_once(
+        src,
+        "RETURN_MODEL='LINEAR_NOTIONAL_V2'\nHORIZONS=",
+        "RETURN_MODEL='LINEAR_NOTIONAL_V2'\nCACHE_MODE='TEMP_GROUPING_SETS_V1'\nHORIZONS=",
+        "inject-cache-mode",
+    )
 
     replacement = r'''_AGG_CACHE_KEY=None
 _AGG_CACHE={}
