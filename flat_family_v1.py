@@ -1,51 +1,80 @@
-diff --git a/execution_learning_v1.py b/execution_learning_v1.py
---- a/execution_learning_v1.py
-+++ b/execution_learning_v1.py
-@@
- FAMILY_STANDBY = int(os.getenv("EXEC_FAMILY_STANDBY", "4"))
-+EXEC_FAMILY_SCHEMA = "EXEC_SIDE_EVENT_V2_FLAT_SPLIT"
+from __future__ import annotations
 
- BINGX_BASE = "https://open-api.bingx.com"
- SERVICE_STARTED_AT = datetime.now(timezone.utc)
-@@
- def pf(gp, gl):
-     gp = float(gp or 0)
-     gl = float(gl or 0)
-     if gl <= 0:
-         return 99.0 if gp > 0 else 0.0
-     return gp / gl
+import json
+
+import execution_learning_v1 as base
+
+MODE = "EXEC_SIDE_EVENT_V2_FLAT_SPLIT"
+FLAT_FAMILY_MODE = "INDEPENDENT_EXECUTION_RANKING_ONLY"
+
+_original_candidate_from_row = base.candidate_from_row
 
 
-+def execution_family_key(rule):
-+    """Split explicit FLAT rules into an independent execution-only family namespace.
-+
-+    This affects ranking only inside execution_discovery_v1_* tables.
-+    It never reads/writes core_discovery_family_state and cannot switch live cores.
-+    """
-+    side = str(rule.get("side") or "")
-+    event_type = str(rule.get("event_type") or "")
-+    if str(rule.get("trend") or "").upper() == "FLAT":
-+        return f"FLAT|{side}|{event_type}"
-+    return f"{side}|{event_type}"
-+
-+
- def candidate_from_row(row, specificity, dims):
-     rule = {"event_type": row["event_type"], "side": row["side"]}
-     for d in dims:
-         rule[d] = row[d]
-@@
-     return {
-         "candidate_id": cid,
--        "family_key": f"{row['side']}|{row['event_type']}",
-+        "family_key": execution_family_key(rule),
-         "specificity": specificity,
-         "event_type": row["event_type"],
-         "side": row["side"],
-         "policy_id": policy_id,
-@@
-         "live_min_span_h": LIVE_MIN_SPAN_H,
-         "policies": list(POLICIES),
-         "groups": [g for g, _ in GROUPS],
-+        "family_schema": EXEC_FAMILY_SCHEMA,
-+        "flat_family_mode": "INDEPENDENT_EXECUTION_RANKING_ONLY",
-     }
+def candidate_from_row(row, specificity, dims):
+    """Reuse existing candidate logic and split only explicit FLAT rules."""
+    candidate = _original_candidate_from_row(row, specificity, dims)
+    rule = candidate.get("rule") or {}
+
+    if str(rule.get("trend") or "").upper() == "FLAT":
+        candidate["family_key"] = (
+            f"FLAT|{candidate.get('side')}|{candidate.get('event_type')}"
+        )
+
+    return candidate
+
+
+# run_discovery() resolves candidate_from_row from execution_learning_v1 globals,
+# so this changes only family grouping/ranking. Candidate IDs, metrics, gates,
+# outcomes and original core_discovery family state remain untouched.
+base.candidate_from_row = candidate_from_row
+
+base.STATUS["family_schema"] = MODE
+base.STATUS["flat_family_mode"] = FLAT_FAMILY_MODE
+
+
+def migrate_existing_flat_family_labels():
+    """Idempotent metadata-only migration inside execution_discovery_v1_candidates."""
+    with base.conn() as c:
+        base.init_db(c)
+        row = c.execute(
+            """
+            WITH moved AS (
+                UPDATE execution_discovery_v1_candidates
+                SET family_key = 'FLAT|' || side || '|' || event_type,
+                    family_rank = NULL,
+                    exec_role = NULL,
+                    updated_at = now()
+                WHERE upper(coalesce(rule->>'trend','')) = 'FLAT'
+                  AND family_key <> 'FLAT|' || side || '|' || event_type
+                RETURNING candidate_id
+            )
+            SELECT count(*)::int AS n FROM moved
+            """
+        ).fetchone()
+
+        return int((row or {}).get("n") or 0)
+
+
+def main():
+    moved = migrate_existing_flat_family_labels()
+
+    print(
+        "EXEC_FLAT_FAMILY_PATCH_OK "
+        + json.dumps(
+            {
+                "mode": MODE,
+                "flat_family_mode": FLAT_FAMILY_MODE,
+                "migrated_existing_candidates": moved,
+                "no_orders": True,
+                "core_family_state_untouched": True,
+            },
+            separators=(",", ":"),
+        ),
+        flush=True,
+    )
+
+    base.main()
+
+
+if __name__ == "__main__":
+    main()
