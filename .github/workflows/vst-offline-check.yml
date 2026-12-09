@@ -1,0 +1,23 @@
+name: VST offline verification
+on:
+  push:
+    branches: [historical-router-v1]
+    paths: ['.github/workflows/vst-offline-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 build_vst_isolated.py
+      - run: python3 -m py_compile execution_vst_isolated_draft.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vst-offline-draft
+          path: execution_vst_isolated_draft.py
+          if-no-files-found: error
