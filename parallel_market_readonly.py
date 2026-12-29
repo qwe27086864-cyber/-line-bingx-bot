@@ -34,38 +34,10 @@ MAX_REQUESTS=220
 MAX_PER_TICK=40
 FULL_HORIZON=False
 
-class QuoteTape:
-    """One HTTP GET per distinct quote request per tick, no auth and no redirects."""
+from public_quote_safe import SafeTape
+class QuoteTape(SafeTape):
     def __init__(self):
-        self.cache={};self.requests=0;self.errors=0
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self,*args,**kwargs):raise RuntimeError("redirect refused")
-        self.opener=urllib.request.build_opener(NoRedirect)
-    def reset(self):self.cache.clear()
-    def __call__(self,path,p=None,tries=1):
-        if path not in ALLOWED or set(p or {})-{"symbol","interval","limit"}:
-            raise HandoffAbort("non-quote endpoint rejected")
-        if p and p.get("symbol") not in SYMBOLS:raise HandoffAbort("symbol outside test universe")
-        key=path,tuple(sorted((p or {}).items()))
-        if key not in self.cache:
-            if self.requests>=MAX_REQUESTS or len(self.cache)>=MAX_PER_TICK:
-                raise HandoffAbort("bounded request allowance exhausted")
-            self.requests+=1
-            try:
-                start=time.monotonic()
-                url="https://open-api.bingx.com"+path+("?" +urllib.parse.urlencode(p) if p else "")
-                req=urllib.request.Request(url,method="GET",headers={"User-Agent":"MarketReadOnlyValidation/1.0","Accept":"application/json"})
-                with self.opener.open(req,timeout=6) as r:
-                    obj=json.loads(r.read(10_000_000))
-                if not isinstance(obj,dict) or str(obj.get("code"))!="0" or "data" not in obj:
-                    raise RuntimeError("public quote non-success")
-                self.cache[key]=(obj,int((time.monotonic()-start)*1000))
-            except Exception as ex:
-                self.errors+=1
-                self.cache[key]=RuntimeError("public quote failed: "+type(ex).__name__)
-        value=self.cache[key]
-        if isinstance(value,Exception):raise value
-        return copy.deepcopy(value)
+        super().__init__(ALLOWED,SYMBOLS,TICK,MAX_REQUESTS,MAX_PER_TICK,HandoffAbort)
 
 class Clock:
     stamp=0.0
@@ -152,7 +124,7 @@ def run():
         contract_data,_=tape("/openApi/swap/v2/quote/contracts")
         allowed={str(x.get("symbol","")).upper() for x in old["data"](contract_data)}
         selected=[s for s in SYMBOLS if s in allowed]
-        if len(selected)<6:raise HandoffAbort("public contract coverage insufficient")
+        if len(selected)!=len(SYMBOLS):raise HandoffAbort("public contract coverage insufficient: all 12 required")
         old["CONTRACTS"]=selected;new["CONTRACTS"]=selected
         start=time.monotonic();cycles=0;seal_count=0;expected=set();max_age=0
         while time.monotonic()-start<DURATION:
@@ -204,7 +176,7 @@ def run():
         print("PUBLIC_SHADOW_ACCEPTANCE",json.dumps({"same_input_ticks":cycles,"symbols":len(selected),
               "active_events":len(new["ACTIVE"]),"follow_snapshots":snapshots,"matched_paper_sides":len(expected)*2,
               "max_capture_delay_ms":max_age,"cooperative_restores":seal_count,"quote_requests":tape.requests,
-              "full_horizon_mode":FULL_HORIZON,"settled_market_events":len(finalized),
+              "recovered_temporary_quotes":tape.recovered,"full_horizon_mode":FULL_HORIZON,"settled_market_events":len(finalized),
               "eligible_complete_240m_events":complete_horizon,"paper_policy_outcomes":closed_paper,
               "production_writes":False,"orders":False,"legacy_export_verified":False}),flush=True)
 if __name__=="__main__":
