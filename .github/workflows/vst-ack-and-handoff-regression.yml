@@ -1,0 +1,69 @@
+name: VST ACK and combined handoff isolated regression
+on:
+  push:
+    branches: [vst-handoff-epoch-proof-20261229]
+    paths:
+      - 'vst_ack_native_id.py'
+      - 'prepare_vst_ack_native.py'
+      - 'test_vst_ack_native_id.py'
+      - 'test_vst_ack_source_integration.py'
+      - 'market_handoff_manifest.py'
+      - 'test_handoff_runtime_smoke.py'
+      - '.github/workflows/vst-ack-and-handoff-regression.yml'
+permissions:
+  contents: read
+jobs:
+  offline-ack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Offline ACK identity, restart, immutable prior ledger tests
+        run: |
+          python -m unittest -v test_vst_ack_native_id
+          python -m py_compile prepare_vst_ack_native.py test_vst_ack_source_integration.py
+  combined-market-paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 568422fdb23a68ff21fb580dfe93f4316142bf7e
+          path: .frozen-market-deployed
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install 'psycopg[binary]==3.3.11'
+      - name: Start disposable loopback-only PostgreSQL
+        run: |
+          docker run --rm -d --network host --cpus=0.5 --memory=1g --name handoff-test-pg \
+            -e POSTGRES_USER=handoff_test_admin -e POSTGRES_DB=postgres \
+            -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18 -c listen_addresses=127.0.0.1 -p 55437
+          for i in $(seq 1 30); do
+            if python -c "import psycopg; c=psycopg.connect('host=127.0.0.1 port=55437 dbname=postgres user=handoff_test_admin connect_timeout=2'); print(c.execute('SELECT version()').fetchone()[0])"; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Ordered v3 Market manifest and frozen four-table integrity
+        run: |
+          python recorder_handoff_frozen_stats.py check
+          python -u test_frozen_market_stats.py
+          python -u test_handoff_runtime_smoke.py
+      - name: Paper atomic batch, parallel capture, and process recovery
+        run: |
+          python -u test_handoff_postgres.py
+          python -u test_handoff_process_recovery.py
+      - name: No legacy reconstruction or replay; isolated natural-drain rehearsal
+        run: python -u test_legacy_epoch_drain.py
+      - name: Stop independent database
+        if: always()
+        run: docker stop handoff-test-pg || true
