@@ -2,6 +2,7 @@
 from pathlib import Path
 import hashlib
 PINNED={
+"core_discovery_engine.py":"afae27c978150ac9dc16bd0d369691d3d1644fd7",
 "market_research_recorder_v2.py":"38d9cd8552d708b7a9aaa0e997cb8d36cfb369c4",
 "recorder_v2_clean_launcher.py":"6969ec4e2ed65a23300e143227b1bf879983d359",
 "linear_notional_v2_launcher.py":"e15c89e869527ef4381f6e35a35d7fc6ecc26e42",

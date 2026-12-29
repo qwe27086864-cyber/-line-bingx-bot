@@ -10,7 +10,7 @@ from test_accounting_split_v3 import fixture
 
 # Strategies remain the original pinned candidate source. This fingerprint is
 # loaded from actual source bytes, not a fabricated production identity.
-SOURCE_FILES=("market_research_recorder_v2.py","recorder_v2_clean_launcher.py",
+SOURCE_FILES=("core_discovery_engine.py","market_research_recorder_v2.py","recorder_v2_clean_launcher.py",
               "linear_notional_v2_launcher.py","execution_learning_v1.py",
               "execution_learning_v4c_live_ready.py","execution_learning_v5c_regime_memory.py",
               "vst_ack_native_id.py","accounting_split_fill_v3.py")

@@ -250,6 +250,12 @@ class Journal:
         require(integer(eligible_ms),"signal time")
         with self.c.transaction():
             self._lock()
+            require(self.c.execute("SELECT 1 FROM gaps LIMIT 1").fetchone() is None,"unresolved input gap")
+            latest=self.c.execute("SELECT content FROM frames ORDER BY seq DESC LIMIT 1").fetchone()
+            require(latest is not None,"no committed frame")
+            clock=json.loads(latest[0])
+            require(clock["observed_ms"]<=eligible_ms<clock["scheduled_ms"]+self.contract.frame_ms,
+                    "VST intent not in current committed frame")
             row=self.c.execute("SELECT e.content,p.capture_delay_ms FROM events e JOIN paper_intents p ON p.event_id=e.id WHERE e.id=%s AND p.side=%s",(event_id,side)).fetchone()
             require(row is not None,"no matching Paper intent")
             e=json.loads(row[0])

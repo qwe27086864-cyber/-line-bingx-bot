@@ -17,14 +17,17 @@ and projections. A gap seals a shadow epoch; a new epoch is not evidence of
 continuous coverage. VST shadow reservations and native ACK locators retain
 their identity, without sending orders or claiming fills. Split accounting
 uses the prior strict proof and is append-only. Learning output evidence is
-isolated, tied to settled fixture inputs and never published. The eight
+isolated, tied to settled fixture inputs and never published. The nine
 pinned Git blobs must match the base exactly.
 
 The 240-minute horizon test uses a **virtual fixture clock**. It tests durable
 frames, recovery, identity, pairs, and storage; it does NOT prove live 240m
 Market or Paper policy results, real exchange fills, or historical VST
-accounting. Paper intent counts are not executed Paper results. A real scanner
-adapter, real approved data provenance, the complete Paper policy/learning
+accounting. Paper intent counts are not executed Paper results. The fixture adapter invokes the exact pinned Market scanner and persists its
+full ordered state and quote request/response tape. It compares interrupted
+and uninterrupted fixture streams and runs the unchanged original Paper
+capture against the journal projection. A real public input adapter and
+approved data provenance, complete Paper policy/learning
 batch flow, all deployed VST consumers and independently verified full legacy
 state or natural drain are still required. The actual original core model
 artifacts and production rows have not been verified, copied, or altered.

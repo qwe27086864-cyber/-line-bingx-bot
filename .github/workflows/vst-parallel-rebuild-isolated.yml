@@ -36,6 +36,8 @@ jobs:
           exit 1
       - name: Atomic shadow journal, restarts, isolated learning and 240m virtual horizon
         run: python -u -m unittest -v rebuild.test_journal.PostgreSQL
+      - name: Pinned Market fixture adapter and unchanged Paper capture
+        run: python -u -m unittest -v rebuild.test_market_adapter.Scanner
       - name: Stop disposable database
         if: always()
         run: docker stop rebuild-test-pg || true
