@@ -5,6 +5,7 @@ on:
     paths:
       - 'parallel_market_readonly.py'
       - 'market_handoff_manifest.py'
+      - 'test_handoff_runtime_smoke.py'
       - '.github/workflows/vst-public-shadow-full-horizon.yml'
   workflow_dispatch:
 permissions:

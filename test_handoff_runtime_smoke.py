@@ -177,6 +177,7 @@ class ManifestIntegration(unittest.TestCase):
         # the actual deployed follow_ctx with simultaneous synthetic horizons.
         from unittest.mock import patch
         import market_handoff_manifest as manifest
+        from recorder_handoff_v1 import candidate_source
         c,schema=new_schema()
         try:
             c.row_factory=psycopg.rows.tuple_row
