@@ -44,3 +44,16 @@ twelve-market real 240-minute results, zero new unmatched/expired signals
 and reconciled actual venue accounting, all service health, rollback
 ability and zero remaining old credential sessions/dependencies. No automatic
 production readiness flag or credential revocation exists in this stage.
+
+### Independent learning batch verification
+
+`rebuild.learning_batch` runs the unchanged V1/V4C/V5C discovery inside a
+repeatable-read transaction on the disposable schema. Its explicit receipt
+binds the algorithm fingerprint, exact content hashes/counts of input tables,
+prior and resulting learned tables, and original completed run ID. It commits
+with the original algorithm writes or rolls back entirely, rejects conflicting
+retries and stale planned source snapshots, and never publishes. The tests
+use synthetic fixtures and check a concurrent new policy outcome can commit
+while an existing learning snapshot remains stable. This is not proof of
+the currently running legacy Paper learner's complete batch handoff or
+production learned state.
