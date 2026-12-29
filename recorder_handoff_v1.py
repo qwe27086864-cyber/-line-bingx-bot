@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from handoff_safety import HandoffAbort, RestoreRejected, restore_checkpoint, take_writer, require_writer, MARKET_LOCK
 from recorder_v2_clean_launcher import load_and_patch
+from market_handoff_manifest import capture_runtime, consume_drain, seal_drain
 
 def replace_one(src, old, new):
     if src.count(old) != 1:
@@ -35,18 +36,9 @@ def q(sql,args=()):
         'c=q("select payload from market_research_v8_events where finalized=false and updated_at>now()-interval \'5 hours\'")\n'
         '    restored=0\n    if c:\n        for (e,) in c.fetchall():\n'
         '            if isinstance(e,dict) and e.get("id") and e.get("_t0"):ACTIVE[e["id"]]=e; restored+=1',
-        '''c=q("select event_id,payload from market_research_v8_events where finalized=false and updated_at>now()-interval '5 hours'")
-    restored=0; rejected={}
-    now=time.time()
-    for event_id,payload in c.fetchall():
-        try:
-            e=restore_checkpoint(event_id,payload,now,TICK)
-            if event_id in ACTIVE:raise RestoreRejected("duplicate_id")
-            ACTIVE[event_id]=e;restored+=1
-        except RestoreRejected as ex:
-            rejected[str(ex)]=rejected.get(str(ex),0)+1
-    log("HANDOFF_RESTORE_AUDIT",{"restored":restored,"rejected":rejected,"source_rows_unchanged":True})
-    if rejected:raise HandoffAbort("unreconciled restore; do not replace existing recorder")''')
+        '''generation=consume_drain(dbc(),globals(),TICK)
+    restored=len(ACTIVE)
+    log("HANDOFF_RESTORE_AUDIT",{"restored":restored,"generation":generation,"source_rows_unchanged":True})''')
     # No finalized historical row may be overwritten. All normal inputs unchanged.
     src = replace_one(src,
         'finalized=(market_research_v8_events.finalized or excluded.finalized)"""',
@@ -77,13 +69,28 @@ def q(sql,args=()):
     src = replace_one(src,'e=make(sym,"NORMAL_CONTROL","LONG",tick,r1,r5,breadth,l1,l5);ACTIVE[e["id"]]=e;CTRL.append({k:v for k,v in e.items() if not k.startswith("_")});STATE["controls"]+=1;save(e);LAST[sym]=time.time()',
         'e=make(sym,"NORMAL_CONTROL","LONG",tick,r1,r5,breadth,l1,l5);save(e);ACTIVE[e["id"]]=e;CTRL.append({k:v for k,v in e.items() if not k.startswith("_")});STATE["controls"]+=1;LAST[sym]=time.time()')
     src = replace_one(src,'threading.Thread(target=lambda:ThreadingHTTPServer(("0.0.0.0",PORT),W).serve_forever(),daemon=True).start()\ndbinit();',
-        'dbinit();threading.Thread(target=lambda:ThreadingHTTPServer(("0.0.0.0",PORT),W).serve_forever(),daemon=True).start();')
+        'lastscan=0;last_tick=0;handoff_ready=False;dbinit();')
     # A crash after the last durable horizon but before settlement must not
     # reprice the stored four-hour observation using a later market tick.
     src = replace_one(src, "            x=tick.get(e.get(\"symbol\"))" if "            x=tick.get(e.get(\"symbol\"))" in src else '            x=tick.get(e["symbol"])',
         '            if e["_next"]==len(FOLLOW):finalize(e);done.append(eid);continue\n            x=tick.get(e["symbol"])')
-    src = replace_one(src, "lastscan=0\nwhile True:", "lastscan=0\nwhile not HANDOFF_STOP.is_set():")
-    src += '\n# Stop only after a durable checkpoint of all still-active events.\nwith dbc().transaction():\n    for e in ACTIVE.values():save(e)\nlog("HANDOFF_DRAIN_OK",{"active_checkpointed":len(ACTIVE),"no_orders":True})\n'
+    src = replace_one(src, "lastscan=0\nwhile True:", "while not HANDOFF_STOP.is_set():")
+    src = replace_one(src,"tick,lat=ticker();now=time.time()","""tick,lat=ticker();now=time.time()
+        if not handoff_ready:
+            if not tick or now-last_tick>TICK:raise HandoffAbort("first resumed quote continuity unproved")
+            for eid,e in ACTIVE.items():
+                try:restore_checkpoint(eid,e,now,TICK)
+                except RestoreRejected as ex:raise HandoffAbort("first resumed quote missed horizon") from ex
+                if e["_next"]<len(FOLLOW) and now-e["_t0"]>=FOLLOW[e["_next"]]*60 and e["symbol"] not in tick:
+                    raise HandoffAbort("first resumed quote missing due event symbol")
+        if tick:last_tick=now""")
+    src = replace_one(src,'        STATE["ticks"]+=1','''        STATE["ticks"]+=1
+        if not handoff_ready:
+            threading.Thread(target=lambda:ThreadingHTTPServer(("0.0.0.0",PORT),W).serve_forever(),daemon=True).start()
+            handoff_ready=True''')
+    src = replace_one(src,"time.sleep(max(3,TICK-(time.time()-t0)))","HANDOFF_STOP.wait(max(3,TICK-(time.time()-t0)))")
+    src += '\n# Seal exactly the state of the stopped loop, never reconstructed SQL counts.\ngeneration=seal_drain(dbc(),ACTIVE,capture_runtime(globals()),save)\nlog("HANDOFF_DRAIN_OK",{"active_checkpointed":len(ACTIVE),"generation":generation,"no_orders":True})\n'
+
     compile(src,path,"exec")
     return path,src
 
@@ -99,7 +106,7 @@ def main():
     signal.signal(signal.SIGINT,lambda *_:stop.set())
     with psycopg.connect(os.environ["DATABASE_URL"],autocommit=True,connect_timeout=5) as c:
         take_writer(c,MARKET_LOCK)
-        ns={"__name__":"__main__","__file__":path,"HANDOFF_CONN":c,"HANDOFF_STOP":stop,"HandoffAbort":HandoffAbort,"RestoreRejected":RestoreRejected,"restore_checkpoint":restore_checkpoint,"require_writer":require_writer}
+        ns={"__name__":"__main__","__file__":path,"HANDOFF_CONN":c,"HANDOFF_STOP":stop,"HandoffAbort":HandoffAbort,"RestoreRejected":RestoreRejected,"restore_checkpoint":restore_checkpoint,"require_writer":require_writer,"capture_runtime":capture_runtime,"consume_drain":consume_drain,"seal_drain":seal_drain}
         exec(compile(src,path,"exec"),ns,ns)
 
 if __name__=="__main__":
