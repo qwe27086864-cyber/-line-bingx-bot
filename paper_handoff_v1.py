@@ -59,7 +59,8 @@ def poll_once(base,c,last_price,now_mon):
     if now_mon-last_price>=base.PRICE_POLL_SECONDS:
         with c.transaction():
             base.update_open_signals(c,tickers)
-        base.refresh_counts(c)
+        # Status requests refresh aggregates on their own connection; a full
+        # outcome-table count must never delay the next capture.
         return now_mon
     return last_price
 
@@ -84,7 +85,6 @@ def run():
         capture.execute(CREATE_CHECKPOINT)
         completed=completion_seed(capture)
         base.seed_existing_c9(capture)
-        base.refresh_counts(capture)
         base.SERVICE_STARTED_AT=first_poll_floor(base.now_utc(),base.SIGNAL_MAX_AGE_SECONDS)
         # First genuine scan before HTTP readiness.
         last_price=poll_once(base,capture,0,time.monotonic())

@@ -7,7 +7,7 @@ permissions:
 jobs:
   synthetic-pg:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,6 +37,9 @@ jobs:
         run: |
           python test_handoff_postgres.py
           python test_handoff_process_recovery.py
+          python test_handoff_runtime_smoke.py
+      - name: Synthetic production-count scale gate
+        run: python test_handoff_scale.py
       - name: Stop disposable database
         if: always()
         run: docker stop handoff-test-pg || true
