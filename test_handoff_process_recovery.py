@@ -57,6 +57,34 @@ with c.transaction():
             c.execute("SELECT pg_advisory_unlock(%s)",(LOCK,))
             c.execute(f"DROP TABLE {table}")
 
+    def test_owned_rows_survive_old_login_revocation_in_disposable_pg(self):
+        suffix=str(time.time_ns())
+        old="synthetic_old_"+suffix
+        new="synthetic_new_"+suffix
+        tbl="synthetic_owned_"+suffix
+        with connection() as c:
+            c.execute(f"CREATE ROLE {old} LOGIN")
+            c.execute(f"CREATE ROLE {new} LOGIN")
+            c.execute(f"GRANT {old} TO {new}")
+            c.execute(f"CREATE TABLE {tbl}(id integer PRIMARY KEY, value text)")
+            c.execute(f"INSERT INTO {tbl} VALUES (1,'original')")
+            c.execute(f"ALTER TABLE {tbl} OWNER TO {old}")
+            try:
+                with psycopg.connect(DSN,user=old,autocommit=True) as legacy:
+                    self.assertEqual(legacy.execute(f"SELECT value FROM {tbl}").fetchone()[0],"original")
+                with psycopg.connect(DSN,user=new,autocommit=True) as replacement:
+                    c.execute(f"ALTER ROLE {old} NOLOGIN")
+                    with self.assertRaises(psycopg.OperationalError):
+                        psycopg.connect(DSN,user=old,autocommit=True)
+                    self.assertEqual(replacement.execute(f"SELECT value FROM {tbl}").fetchone()[0],"original")
+                    replacement.execute(f"INSERT INTO {tbl} VALUES(2,'new')")
+                    self.assertEqual(replacement.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0],2)
+                    self.assertEqual(c.execute("SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid=%s::regclass",(tbl,)).fetchone()[0],old)
+            finally:
+                c.execute(f"DROP TABLE {tbl}")
+                c.execute(f"DROP ROLE {new}")
+                c.execute(f"DROP ROLE {old}")
+
     def test_2500_checkpoint_restore_preserves_all_identities_and_payloads(self):
         """Synthetic scale comparable by event count only, not production latency."""
         now = time.time()

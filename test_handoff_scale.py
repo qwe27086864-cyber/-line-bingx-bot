@@ -32,20 +32,20 @@ class Scale(unittest.TestCase):
         t0=time.monotonic()
         c.execute("""INSERT INTO execution_learning_v1_signals(event_id,side,symbol,event_type,pattern_key,signal_at,observed_entry_price,status,policy_state)
             SELECT 'syn-s-'||i,'LONG','TEST-USDT','TEST_EVENT','TEST|UP|HIGH|LOW|TREND|MID|ASIA',
-                   now()-(i%43200)*interval '1 minute',100,'CLOSED','{}'::jsonb FROM generate_series(1,%s)i""",(S,))
+                   now()-(i%%43200)*interval '1 minute',100,'CLOSED','{}'::jsonb FROM generate_series(1,%s)i""",(S,))
         c.execute("""INSERT INTO market_research_v8_events(event_id,created_at,updated_at,symbol,event_type,payload,finalized)
             SELECT 'syn-m-'||i,now()-interval '2 days',now()-interval '2 days','TEST-USDT','TEST_EVENT','{}'::jsonb,i<=%s-5000
             FROM generate_series(1,%s)i""",(E,E))
         c.execute("""INSERT INTO execution_learning_v1_outcomes(event_id,side,policy_id,symbol,event_type,pattern_key,signal_at,net_pct,capture_delay_ms)
            SELECT 'syn-o-'||i,
-                  (ARRAY['LONG','SHORT'])[(i/6)%2+1],
-                  (ARRAY['H60','H120','H240','TP3_SL2_120','TP4_SL2P5_120','TP5_SL3_240','TP6_SL3_240'])[(i/12)%7+1],
-                  'TEST-USDT','TEST'||(i%6),
-                  'TEST'||(i%6)||'|'||
-                  'T'||((i/84)%3)||'|'||'V'||((i/252)%2)||'|'||'S'||((i/504)%2)||'|'||
-                  'R'||((i/1008)%4)||'|'||'A'||((i/4032)%3)||'|'||'L'||((i/12096)%3),
-                  now()-(i%43200)*interval '1 minute',
-                  CASE WHEN (i/36288)%2=0 THEN -0.20 ELSE 0.05 END,100
+                  (ARRAY['LONG','SHORT'])[(i/6)%%2+1],
+                  (ARRAY['H60','H120','H240','TP3_SL2_120','TP4_SL2P5_120','TP5_SL3_240','TP6_SL3_240'])[(i/12)%%7+1],
+                  'TEST-USDT','TEST'||(i%%6),
+                  'TEST'||(i%%6)||'|'||
+                  'T'||((i/84)%%3)||'|'||'V'||((i/252)%%2)||'|'||'S'||((i/504)%%2)||'|'||
+                  'R'||((i/1008)%%4)||'|'||'A'||((i/4032)%%3)||'|'||'L'||((i/12096)%%3),
+                  now()-(i%%43200)*interval '1 minute',
+                  CASE WHEN (i/36288)%%2=0 THEN -0.20 ELSE 0.05 END,100
            FROM generate_series(1,%s)i""",(N,))
         for tbl in ["execution_learning_v1_signals","execution_learning_v1_outcomes","market_research_v8_events"]:
             c.execute("ANALYZE "+tbl)
