@@ -1,0 +1,54 @@
+name: VST formal consumer isolated contract
+on:
+  push:
+    branches: [vst-handoff-epoch-proof-20261229]
+    paths: ['test_formal_consumer_contract.py', '.github/workflows/vst-formal-consumer-contract.yml']
+permissions:
+  contents: read
+jobs:
+  consumer-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 568422fdb23a68ff21fb580dfe93f4316142bf7e
+          path: .contract-sources/market
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 3cbc409ddcf48c6be958e2ccda4c71fd66a732d6
+          path: .contract-sources/paper
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: a83e85a0093966b52c115ba106a3f7bbacae95b9
+          path: .contract-sources/core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 6ca280b3fca424da7b4a7fdae7bec7831989f233
+          path: .contract-sources/flat
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install 'psycopg[binary]==3.3.11'
+      - name: Start disposable loopback PostgreSQL
+        run: |
+          docker run --rm -d --network host --cpus=0.5 --memory=1g --name handoff-test-pg \
+            -e POSTGRES_USER=handoff_test_admin -e POSTGRES_DB=postgres \
+            -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18 -c listen_addresses=127.0.0.1 -p 55437
+          for i in $(seq 1 30); do
+            if python -c "import psycopg; c=psycopg.connect('host=127.0.0.1 port=55437 dbname=postgres user=handoff_test_admin connect_timeout=2'); print(c.execute('SELECT version()').fetchone()[0])"; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Rehearse pinned consumers and prove remaining hard blockers
+        run: python -u test_formal_consumer_contract.py
+      - name: Stop disposable database
+        if: always()
+        run: docker stop handoff-test-pg || true
