@@ -1,0 +1,42 @@
+name: VST handoff isolated PostgreSQL validation
+on:
+  push:
+    branches: [vst-handoff-validation-20261229]
+permissions:
+  contents: read
+jobs:
+  synthetic-pg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned test dependency
+        run: python -m pip install 'psycopg[binary]==3.3.11'
+      - name: Start disposable loopback-only PostgreSQL 16.2
+        run: |
+          docker run --rm -d --network host --name handoff-test-pg \
+            -e POSTGRES_USER=handoff_test_admin -e POSTGRES_DB=postgres \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            postgres:16.2 -c listen_addresses=127.0.0.1 -p 55437
+          for i in $(seq 1 30); do
+            if python -c "import psycopg; c=psycopg.connect('host=127.0.0.1 port=55437 dbname=postgres user=handoff_test_admin connect_timeout=2'); print(c.execute('SELECT version()').fetchone()[0])"; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Static and unit checks
+        run: |
+          python recorder_handoff_v1.py check
+          python paper_handoff_v1.py check
+          python -m unittest -v test_handoff_safety.py
+      - name: Isolated synthetic DB integration
+        run: |
+          python test_handoff_postgres.py
+          python test_handoff_process_recovery.py
+      - name: Stop disposable database
+        if: always()
+        run: docker stop handoff-test-pg || true
