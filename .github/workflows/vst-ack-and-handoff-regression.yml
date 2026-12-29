@@ -7,6 +7,8 @@ on:
       - 'prepare_vst_ack_native.py'
       - 'test_vst_ack_native_id.py'
       - 'test_vst_ack_source_integration.py'
+      - 'test_vst_live_copy_contract.py'
+      - 'test_legacy_market_export_contract.py'
       - 'market_handoff_manifest.py'
       - 'test_handoff_runtime_smoke.py'
       - '.github/workflows/vst-ack-and-handoff-regression.yml'
@@ -26,7 +28,7 @@ jobs:
       - name: Offline ACK identity, restart, immutable prior ledger tests
         run: |
           python -m unittest -v test_vst_ack_native_id
-          python -m py_compile prepare_vst_ack_native.py test_vst_ack_source_integration.py
+          python -m py_compile prepare_vst_ack_native.py test_vst_ack_source_integration.py test_vst_live_copy_contract.py
   combined-market-paper:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -42,6 +44,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Prove actual pinned legacy source export limitation (negative gate)
+        run: python -u test_legacy_market_export_contract.py --pinned-source .frozen-market-deployed
       - run: python -m pip install 'psycopg[binary]==3.3.11'
       - name: Start disposable loopback-only PostgreSQL
         run: |

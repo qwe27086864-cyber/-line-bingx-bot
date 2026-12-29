@@ -9,8 +9,10 @@ import ast
 import argparse
 
 EXPECTED = {
-    "multi_core.py": "47966969a70cac8de2ac48e9698ff2bf5015b3a71eb95d2c03e04aeb0a9c533d",
-    "transport.py": "33b0a53cdb46e9a90c59622a6363f57ce0b69eaf8913e86ef204b17e955fe5cb",
+    "multi_core.py": "553c516bb4ee41ef0b0b83d880b5b5d3dcbabd7e18e020c7785c2df4d9b1b09c",
+    "transport.py": "5f9c94f1905c2695089dd28816c0e609a10efa117f238b071baaa766d8b69719",
+    "vst5.py": "b9252612150d0433854b1bfe58a488a49d717a4a3e405a9dfdd329d70f1ed0bf",
+    "feedback_sync.py": "8941e784a98e814950efabcb7d9896947487bd069b616ea5dbef8a4d9542db21",
 }
 
 
@@ -45,16 +47,23 @@ def rewrite_transport(source):
     return source
 
 
-def prepare(src, dest):
-    src, dest = Path(src).resolve(), Path(dest).resolve()
-    if dest.exists():
-        raise ValueError("OUTPUT_MUST_NOT_EXIST")
+def verify_source_bundle(src):
+    """Compare exact bytes of the four reviewed code files, no live reads."""
+    src = Path(src).resolve()
     contents = {}
     for name, digest in EXPECTED.items():
         raw = (src / name).read_bytes()
         if hashlib.sha256(raw).hexdigest() != digest:
             raise ValueError("UNREVIEWED_SOURCE:" + name)
         contents[name] = raw.decode()
+    return contents
+
+
+def prepare(src, dest):
+    dest = Path(dest).resolve()
+    if dest.exists():
+        raise ValueError("OUTPUT_MUST_NOT_EXIST")
+    contents = verify_source_bundle(src)
     result = {"multi_core.py": rewrite_mirror(contents["multi_core.py"]),
               "transport.py": rewrite_transport(contents["transport.py"]),
               "vst_ack_native_id.py": Path(__file__).with_name("vst_ack_native_id.py").read_text()}
