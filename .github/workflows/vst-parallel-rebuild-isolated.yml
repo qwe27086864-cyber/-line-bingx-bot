@@ -21,7 +21,7 @@ jobs:
       - name: Prove source identity and offline regression
         run: |
           python -m rebuild.source_guard
-          python -m unittest -v rebuild.test_journal.Domain test_vst_ack_native_id test_accounting_split_v3 rebuild.test_public_quote_safe
+          python -m unittest -v rebuild.test_journal.Domain test_vst_ack_native_id test_accounting_split_v3 rebuild.test_public_quote_safe rebuild.test_vst_routing_batch.Domain
       - name: Install test driver
         run: python -m pip install 'psycopg[binary]==3.3.11'
       - name: Start disposable loopback-only PostgreSQL
@@ -36,6 +36,8 @@ jobs:
           exit 1
       - name: Atomic shadow journal, restarts, isolated learning and 240m virtual horizon
         run: python -u -m unittest -v rebuild.test_journal.PostgreSQL
+      - name: Atomic complete VST routing coverage, interruption and recovery
+        run: python -u -m unittest -v rebuild.test_vst_routing_batch.PostgreSQL
       - name: Pinned Market fixture adapter and unchanged Paper capture
         run: python -u -m unittest -v rebuild.test_market_adapter.Scanner
       - name: Actual original V1/V4C/V5C atomic learning batch and receipt

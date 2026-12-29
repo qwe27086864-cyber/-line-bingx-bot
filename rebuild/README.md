@@ -63,3 +63,21 @@ use synthetic fixtures and check a concurrent new policy outcome can commit
 while an existing learning snapshot remains stable. This is not proof of
 the currently running legacy Paper learner's complete batch handoff or
 production learned state.
+
+### Complete routing batch fence (offline shadow only)
+
+The original journal could persist the frame and Paper pair before recording
+VST reservations separately. A process interruption could therefore leave a
+valid-looking frame with a missing VST reservation. `RoutedJournal` is a
+separate opt-in isolated journal: it requires a pinned core inventory and
+independently captured original router decisions for every Paper side/core,
+including ineligible decisions, and matches exactly the eligible reservations.
+A frame, both Paper sides, all eligible reservations and its immutable receipt
+commit atomically; missing decisions, missing/duplicate reservations, changed
+retries, expired/out-of-frame timestamps, and unsealed recovery fail closed.
+It cannot submit or resend orders, and does not change TTL, trade rules or
+learning. No production switch or migration is included. It verifies the
+provided independent decision matrix and durable projection; the test fixture
+does not establish real deployed router eligibility, ACK resolution, fills,
+or zero live missed/expired signals. The existing native ACK locator and
+strict split-fill accounting proofs remain unchanged.
