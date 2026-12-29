@@ -160,6 +160,17 @@ class ManifestIntegration(unittest.TestCase):
                     "seal_seconds":round(elapsed,3),"seal_and_restore_seconds":round(time.monotonic()-t0,3)}),flush=True)
             self.assertLess(time.monotonic()-t0,15)
         finally:c.close()
+    def test_restore_keeps_shared_active_ring_fields(self):
+        c,schema=new_schema()
+        try:
+            e=fixture_event(c);ns=synthetic_ns()
+            ns["REC"].append({k:v for k,v in e.items() if not k.startswith("_")})
+            c.row_factory=psycopg.rows.tuple_row
+            synthetic_seal(c,e,ns)
+            resumed=synthetic_ns();consume_drain(c,resumed,15)
+            resumed["ACTIVE"][e["id"]]["entries"]["market"]["mfe"]=9.5
+            self.assertEqual(resumed["REC"][-1]["entries"]["market"]["mfe"],9.5)
+        finally:c.close()
     def test_atomic_seal_rollback(self):
         c,schema=new_schema()
         try:

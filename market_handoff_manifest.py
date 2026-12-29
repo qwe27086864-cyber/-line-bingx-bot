@@ -156,6 +156,16 @@ def consume_drain(conn, ns, tick, now=None):
             restored[k]=checked
         restore_runtime(ns,body["runtime"])
         ns["ACTIVE"].update(restored)
+        # REC and CTRL were shallow copies of the original ACTIVE entries.
+        # Reconnect matching mutable fields after serialization so subsequent
+        # observations continue updating the same diagnostic ring values.
+        for ring in ("REC","CTRL"):
+            for row in ns[ring]:
+                event=restored.get(row.get("id"))
+                if event:
+                    for key,value in list(row.items()):
+                        if isinstance(value,(dict,list)) and key in event and value==event[key]:
+                            row[key]=event[key]
         cur=conn.execute(f"UPDATE {TABLE} SET phase='RUNNING' WHERE singleton AND generation=%s AND phase='DRAINED'",(generation,))
         if cur.rowcount!=1:raise HandoffAbort("checkpoint ownership changed")
     return generation

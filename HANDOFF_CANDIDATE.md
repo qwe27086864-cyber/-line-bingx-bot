@@ -117,3 +117,16 @@ delete the marker or regenerate a supposedly clean manifest.
 Isolated tests exercise missing/dirty/modified/stale seals, unmatched IDs,
 transactional rollback, representative active/history volume and full launcher
 restart. These are synthetic tests, not approval for production deployment.
+
+## Bounded public-quote dual-version rehearsal
+A separate GitHub-hosted job exercises the existing recorder logic and candidate
+with one shared public quote tape and identical clock, a limited 12-symbol test
+universe, strict bounded request budget and unchanged Paper signal TTL. The
+candidate writes exclusively to disposable localhost PostgreSQL; the baseline
+uses memory, with no production credentials, private endpoints or orders.
+The actual cooperative state seal and restart is exercised mid-sample, followed
+by exact active/state comparison and Paper side coverage. Public feed denial,
+rate limits, cadence failure, no eligible events, or any discrepancy is a failed
+or inconclusive rehearsal, not permission to deploy. This is not a full-market
+or four-hour outcome study and cannot attest to unexported legacy process
+memory. The original production deployment is not changed.
