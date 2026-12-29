@@ -23,6 +23,7 @@ jobs:
       - name: Verify isolated DB and unchanged strategy files
         run: |
           python -m rebuild.source_guard
+          python -m unittest -v rebuild.test_public_quote_safe
           docker run --rm -d --network host --cpus=2 --memory=2g --name rebuild-test-pg \
             -e POSTGRES_USER=rebuild_test_admin -e POSTGRES_DB=vst_rebuild_test \
             -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18 -c listen_addresses=127.0.0.1 -p 55438

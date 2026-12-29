@@ -1,8 +1,9 @@
 """Bounded, shared, public-only quote retrieval for isolated rehearsals.
 
 No quote is fabricated or substituted. Recover only a known temporary failure
-inside the original frame; signal TTL, coverage, comparison and cadence gates
-remain unchanged. Rate-limit/blocked/unknown codes terminate the test.
+inside the original scheduled frame; signal TTL, coverage, comparison and
+cadence gates remain unchanged. Rate-limit/blocked/unknown codes terminate.
+The documented internal error 109500 is retryable only on public swap klines.
 """
 import copy
 import json
@@ -30,8 +31,10 @@ class SafeTape:
         self.opener=opener or urllib.request.build_opener(NoRedirect)
         self.clock=clock;self.sleep=sleep;self.emit=emit;self.requests=0;self.errors=0;self.recovered=0
         self.reset()
-    def reset(self):
-        self.cache={};self.frame_attempts=0;self.deadline=self.clock()+self.frame_seconds
+    def reset(self,deadline=None):
+        self.cache={};self.frame_attempts=0
+        local_deadline=self.clock()+self.frame_seconds
+        self.deadline=local_deadline if deadline is None else min(local_deadline,deadline)
     def _read(self,path,p):
         if self.requests>=self.total_budget or self.frame_attempts>=self.frame_budget:
             raise QuoteFailure("bounded_request_budget")
@@ -43,17 +46,24 @@ class SafeTape:
         try:
             with self.opener.open(req,timeout=min(6,left-.25)) as r:
                 raw=r.read(10_000_001)
+            if self.clock()>=self.deadline:raise QuoteFailure("frame_deadline")
             if len(raw)>10_000_000:raise QuoteFailure("oversize")
             try:obj=json.loads(raw)
             except (ValueError,UnicodeError):raise QuoteFailure("invalid_json") from None
             if not isinstance(obj,dict):raise QuoteFailure("invalid_response")
             code=str(obj.get("code"))
             if code!="0":
-                # BingX documents only 100500 as temporary system busy here.
-                # 100410 rate-limit / 109429 circuit breaker are never retried.
+                # BingX swap-market API reference: 100500 system busy; 109500
+                # internal server error. Limit the new recovery to the exact
+                # public GET endpoint that failed the two long rehearsals.
+                # https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-market/api-reference.md
+                # Rate limits, circuit breakers and unknown codes never retry.
                 safe=code if code.isascii() and code.isdigit() and len(code)<=12 else "UNKNOWN"
-                raise QuoteFailure("venue_code",safe,transient=safe=="100500")
+                kline_internal=(safe=="109500" and path=="/openApi/swap/v3/quote/klines")
+                raise QuoteFailure("venue_code",safe,transient=(safe=="100500" or kline_internal),
+                                   delay=1.0 if kline_internal else .75)
             if "data" not in obj:raise QuoteFailure("missing_data")
+            if self.clock()>=self.deadline:raise QuoteFailure("frame_deadline")
             return obj
         except urllib.error.HTTPError as ex:
             delay=.75

@@ -30,7 +30,13 @@ capture against the journal projection. The independent public shadow workflow u
 frames, a bounded sample profile (DEEP=1, WICK=3, NEG=1; not production config),
 one shared strict public quote tape and 252 real minutes, with the original
 Paper capture and exits. It rejects incomplete or late frames rather than
-reusing previous prices. Ticker receipt time is not exchange event-time proof.
+reusing previous prices. The failed 2026-12-30 public run (BCH-USDT klines,
+109500) motivated one bounded identical public GET retry for the documented
+internal error, only on `/openApi/swap/v3/quote/klines`. The original scheduled
+frame deadline and both request budgets remain hard bounds; persistent errors,
+rate limits, unknown codes and late data still terminate. The same response
+is shared by both scanners. This is not an order retry or a change to the
+production strategy. Ticker receipt time is not exchange event-time proof.
 Approved production data provenance and complete Paper learning
 batch flow, all deployed VST consumers and independently verified full legacy
 state or natural drain are still required. The actual original core model

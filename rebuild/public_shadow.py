@@ -62,7 +62,7 @@ def run():
             wait=target-time.monotonic()
             if wait>0:time.sleep(wait)
             scheduled=start_wall+(seq-1)*15000
-            tape.reset()
+            tape.reset(deadline=target+15)
             def fetch(path,params):
                 raw,lat=tape(path,params or None)
                 # Restrict the public input universe to the same twelve markets.
@@ -113,7 +113,8 @@ def run():
                 cycles=seq
                 if seq%4==0:
                     print("REBUILD_PUBLIC_PROGRESS",json.dumps({"frames":seq,"market_coverage":12,"active":len(b["active"]),
-                            "actual_paper_sides":matched,"max_capture_ms":max_capture,"requests":tape.requests,"restores":restores}),flush=True)
+                            "actual_paper_sides":matched,"max_capture_ms":max_capture,"requests":tape.requests,"restores":restores,
+                            "recovered_quotes":tape.recovered}),flush=True)
             except Exception as ex:
                 # Preserve gaps only where the proposed frame did not commit.
                 # If the frame did commit but Paper failed, report a terminal
@@ -124,7 +125,8 @@ def run():
                         j.record_gap(seq,"public validation terminated: "+type(ex).__name__)
                 except Exception:pass
                 print("REBUILD_PUBLIC_TERMINAL",json.dumps({"frame":seq,"completed_frames":cycles,"max_capture_ms":max_capture,
-                      "actual_paper_sides":matched,"requests":tape.requests,"restores":restores,"error":type(ex).__name__}),flush=True)
+                      "actual_paper_sides":matched,"requests":tape.requests,"restores":restores,"recovered_quotes":tape.recovered,
+                      "market_coverage":12 if cycles else 0,"error":type(ex).__name__}),flush=True)
                 raise
         remaining=start_mono+DURATION_FRAMES*15-time.monotonic()
         if remaining>0:time.sleep(remaining)
