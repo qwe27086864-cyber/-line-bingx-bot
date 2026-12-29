@@ -84,3 +84,48 @@ full activity/settlement audit, and all consumers and learner batches safe.
 Do not inject code into the running legacy process or force a restart to
 obtain it. No live service, role, credential, database rows, or strategy
 changed during this follow-up.
+
+## 23:04 Sydney accounting and full-duration follow-up
+Public run 52483662735 failed after the last logged 556 common-input cycles,
+139 active events, 38 matched Paper sides and two successful cooperative
+restores. Both versions received the same XRP public quote failure. No
+PUBLIC_SHADOW_ACCEPTANCE was printed; this is not a complete 240-minute test.
+A different branch now runs 52517095832, with one bounded retry for a verified
+temporary 100500/system-busy, timeout or supported HTTP 5xx only inside the
+unchanged 15-second sampling frame and original total/frame request budgets.
+Rate/circuit-breaker/unknown codes, missing data, insufficient all-12 coverage,
+or breached cadence still fail. No stale-price substitution, dropped frames,
+or relaxed Paper TTL. 10 offline quote tests passed.
+
+The latest 22:39 monitor reported 122 HISTORY_ACCOUNTING_MISMATCH WAIT log
+events, not unique orders, and could not perform a DB SELECT. The approved
+23:04 read of operational audit current timestamp 22:44:21 Sydney covers a
+different bounded sample with 7 HISTORY_ACCOUNTING_MISMATCH events; do not
+treat the count change as a verified recovery. Feedback-health records=197,
+pending=78, healthy flag true; pending includes non-final positions, not 78
+accounting anomalies. No current individual order/fill evidence available.
+Historic approved audit from 12:37 Sydney demonstrates seven exact V2 proofs
+where displayed price arithmetic differs but quote amounts reconcile within
+0.0001; one non-comparable external closure correctly remains rejected.
+
+Reviewed V2 accounting only accepts one fill per leg; candidate V3 handles
+multiple bounded rows of the same exact entry and exit native orders, requires
+all quantities, side, symbol, position, time and quote amount consistency,
+rejects normalized duplicate fill fingerprints, validates unique fill IDs
+if returned, keeps 0.0001 realized/net/fee tolerances unchanged. No inference
+of completeness from missing fills or unseen pagination; full exact total
+quantity is required. Existing single-fill V2 behavior is preserved.
+New V3 proofs cannot automatically overlay historical review rows, and worker
+evidence captures all fill rows rather than truncating. Existing worker
+request budget, near-due position exclusion, rate limits and no-order lock
+remain unchanged. Eleven offline synthetic tests and four reviewed-source
+integration tests (including all seven original audited real single fills,
+one noncomparable rejection) passed locally. The worker source, exact current
+deployed code and current individual fill evidence remain unverified. Thus
+the new candidate is not proof of cause or cure of latest 122 log events.
+
+No live API orders, DB writes, code deployment, credential changes or
+learning-result changes have been made. CI only uses synthetic test data;
+approved private audit records are not uploaded to GitHub. All previously
+identified first-legacy-export, consumer boundary, Paper, service and
+zero-new-miss conditions remain mandatory.

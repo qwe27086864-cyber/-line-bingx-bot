@@ -8,6 +8,10 @@ on:
       - 'test_vst_ack_native_id.py'
       - 'test_vst_ack_source_integration.py'
       - 'test_vst_live_copy_contract.py'
+      - 'accounting_split_fill_v3.py'
+      - 'prepare_accounting_split_v3.py'
+      - 'test_accounting_split_v3.py'
+      - 'test_accounting_source_contract.py'
       - 'test_legacy_market_export_contract.py'
       - 'market_handoff_manifest.py'
       - 'test_handoff_runtime_smoke.py'
@@ -27,8 +31,8 @@ jobs:
           python-version: "3.12"
       - name: Offline ACK identity, restart, immutable prior ledger tests
         run: |
-          python -m unittest -v test_vst_ack_native_id
-          python -m py_compile prepare_vst_ack_native.py test_vst_ack_source_integration.py test_vst_live_copy_contract.py
+          python -m unittest -v test_vst_ack_native_id test_accounting_split_v3
+          python -m py_compile prepare_vst_ack_native.py test_vst_ack_source_integration.py test_vst_live_copy_contract.py prepare_accounting_split_v3.py test_accounting_source_contract.py
   combined-market-paper:
     runs-on: ubuntu-latest
     timeout-minutes: 30
