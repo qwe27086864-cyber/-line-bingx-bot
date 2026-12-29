@@ -211,7 +211,12 @@ class Journal:
         with self.c.transaction():
             self._lock()
             previous=None; previous_hash=ZERO; expected_events={}; expected_outcomes={}; expected_intents=set()
-            for seq,raw,prior,h in self.c.execute("SELECT seq,content,prev_hash,frame_hash FROM frames ORDER BY seq"):
+            # Stream potentially large exact checkpoints rather than loading
+            # the entire history into client memory.
+            cursor=self.c.cursor(name="rebuild_recovery")
+            cursor.itersize=8
+            cursor.execute("SELECT seq,content,prev_hash,frame_hash FROM frames ORDER BY seq")
+            for seq,raw,prior,h in cursor:
                 require(prior==previous_hash and h==sha(prior+":"+raw),"invalid frame hash chain")
                 f=json.loads(raw)
                 require(seq==f["seq"],"frame identity mismatch")
@@ -223,6 +228,7 @@ class Journal:
                     require(e["id"] not in expected_outcomes,"duplicate outcome in chain")
                     expected_outcomes[e["id"]]=(seq,encode(e))
                 previous,previous_hash=f,h
+            cursor.close()
             require(expected_events=={i:(s,p) for i,s,p in self.c.execute("SELECT id,created_seq,content FROM events")},"event projection mismatch")
             require(expected_outcomes=={i:(s,p) for i,s,p in self.c.execute("SELECT id,closed_seq,content FROM outcomes")},"outcome projection mismatch")
             require(expected_intents==set(self.c.execute("SELECT event_id,side,capture_delay_ms FROM paper_intents")),"Paper pair projection mismatch")

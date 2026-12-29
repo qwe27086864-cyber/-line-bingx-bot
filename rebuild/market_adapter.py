@@ -1,6 +1,6 @@
 """Exact pinned Market scanner, connected to the isolated rebuild journal.
 
-Only injected fixture data is accepted here; no network connector, database
+Only an injected fixture or bounded public quote callback is accepted here; no private network connector, database
 credentials, production launch, replay or trading. The pinned strategy source
 is executed only above its server/main-loop boundary. A failed frame is never
 replaced with stale data. Restore is from the complete new journal, not legacy.
@@ -21,7 +21,10 @@ def denied(*args,**kwargs):
     raise Rejected("direct network/database operation denied")
 
 class MarketAdapter:
-    def __init__(self,journal):
+    def __init__(self,journal,source="synthetic_fixture",profile="original_fixture_defaults"):
+        require((source,profile) in (("synthetic_fixture","original_fixture_defaults"),("public_bingx","public_12_bounded")),"unsupported isolated source/profile")
+        self.source=source
+        self.profile=profile
         self.j=journal
         self.clock=Clock()
         self.failed=False
@@ -38,13 +41,15 @@ class MarketAdapter:
         ns.update(time=clock,datetime=FixedDatetime,random=random.Random(291226),DBURL="",TICK=15,
                   CONTRACTS=sorted(MARKETS),LAST_CONTRACT=0,lastscan=0,last_tick=0,
                   getj=denied,q=denied,dbc=denied,dbinit=denied,save=denied,finish=denied)
+        if profile=="public_12_bounded":
+            ns.update(DEEP=1,WICK_PER_MIN=3,NEG=1)
         self.ns=ns
         recovered=journal.recover()
         require(not recovered["gap"],"input gap: new shadow epoch required")
         self.last=recovered["frame"]
         if self.last:
             runtime=self.last["runtime"]
-            require(runtime.get("source")=="synthetic_fixture" and "scanner" in runtime,"scanner checkpoint required")
+            require(runtime.get("source")==source and runtime.get("profile")==profile and "scanner" in runtime,"scanner checkpoint required")
             global_rng=random.getstate()
             try:
                 restore_runtime(ns,runtime["scanner"])
@@ -72,6 +77,13 @@ class MarketAdapter:
                 "pattern_key":e["pattern_key"],"decision_ms":round(e["_t0"]*1000),
                 "payload":copy.deepcopy(e)}
     def step_fixture(self,seq,scheduled_ms,observed_ms,capture_ms,fetch):
+        require(self.source=="synthetic_fixture","public input cannot use a fixture clock")
+        return self._step(seq,scheduled_ms,observed_ms,lambda:capture_ms,fetch)
+    def step_public(self,seq,scheduled_ms,observed_ms,fetch):
+        import time
+        require(self.source=="public_bingx","fixture source cannot claim public observations")
+        return self._step(seq,scheduled_ms,observed_ms,lambda:time.time_ns()//1000000,fetch)
+    def _step(self,seq,scheduled_ms,observed_ms,capture_clock,fetch):
         require(not self.failed,"adapter must reopen from durable state after a failure")
         require(seq==(self.last["seq"]+1 if self.last else 1),"unexpected frame sequence")
         ns=self.ns
@@ -127,14 +139,18 @@ class MarketAdapter:
             require(not faults and not ns["STATE"]["errors"],"incomplete fixture quote or scanner error")
             active=[self.wrap(e) for e in ns["ACTIVE"].values()]
             frame={"seq":seq,"scheduled_ms":scheduled_ms,"observed_ms":observed_ms,"quotes":quotes,
-                   "capture_ms":capture_ms,"active":active,"new_events":[e for e in active if e["id"] not in before],
-                   "finalized":finished,"runtime":{"source":"synthetic_fixture","scanner":self.snapshot(),"input_tape":tape}}
+                   "capture_ms":capture_clock(),"active":active,"new_events":[e for e in active if e["id"] not in before],
+                   "finalized":finished,"runtime":{"source":self.source,"profile":self.profile,"scanner":self.snapshot(),"input_tape":tape}}
         except Exception as ex:
             self.failed=True
             self.j.record_gap(seq,"fixture input/scanner failed: "+type(ex).__name__)
             raise
         try:
             self.j.commit_frame(frame)
+        except Rejected as ex:
+            self.failed=True
+            self.j.record_gap(seq,"frame validation failed: "+str(ex)[:180])
+            raise
         except BaseException:
             # A DB failure is not a proven quote gap. Reopen from committed
             # state and reconcile the exact frame; never proceed from memory.

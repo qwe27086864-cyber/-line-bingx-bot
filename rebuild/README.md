@@ -26,8 +26,12 @@ Market or Paper policy results, real exchange fills, or historical VST
 accounting. Paper intent counts are not executed Paper results. The fixture adapter invokes the exact pinned Market scanner and persists its
 full ordered state and quote request/response tape. It compares interrupted
 and uninterrupted fixture streams and runs the unchanged original Paper
-capture against the journal projection. A real public input adapter and
-approved data provenance, complete Paper policy/learning
+capture against the journal projection. The independent public shadow workflow uses 12 markets, original 15-second
+frames, a bounded sample profile (DEEP=1, WICK=3, NEG=1; not production config),
+one shared strict public quote tape and 252 real minutes, with the original
+Paper capture and exits. It rejects incomplete or late frames rather than
+reusing previous prices. Ticker receipt time is not exchange event-time proof.
+Approved production data provenance and complete Paper learning
 batch flow, all deployed VST consumers and independently verified full legacy
 state or natural drain are still required. The actual original core model
 artifacts and production rows have not been verified, copied, or altered.
