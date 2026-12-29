@@ -112,6 +112,10 @@ def process(ns,tick):
     ns["STATE"]["ticks"]+=1
 
 def compare(old,new):
+    # Fail at the handoff itself, not only once divergent processing reaches
+    # the one-symbol follow context cache at a later horizon.
+    if list(old["ACTIVE"])!=list(new["ACTIVE"]):
+        raise HandoffAbort("same-input active processing order discrepancy")
     for k in ("ACTIVE","H","LAST","LAST_WICK_BAR","PAT","REC","FIN","CTRL",
               "FOLLOW_CACHE","CONTRACTS","LAST_CONTRACT","ROT","lastscan","last_tick"):
         if old[k]!=new[k]:raise HandoffAbort("same-input version discrepancy: "+k)

@@ -171,6 +171,75 @@ class ManifestIntegration(unittest.TestCase):
             resumed["ACTIVE"][e["id"]]["entries"]["market"]["mfe"]=9.5
             self.assertEqual(resumed["REC"][-1]["entries"]["market"]["mfe"],9.5)
         finally:c.close()
+    def test_active_processing_order_and_follow_cache(self):
+        # Real PG may return a different row order after checkpointing. Force
+        # that legal ordering to reproduce the old manifest bug, then execute
+        # the actual deployed follow_ctx with simultaneous synthetic horizons.
+        from unittest.mock import patch
+        import market_handoff_manifest as manifest
+        c,schema=new_schema()
+        try:
+            c.row_factory=psycopg.rows.tuple_row
+            _,src=candidate_source()
+            save_node=next(n for n in ast.parse(src).body if isinstance(n,ast.FunctionDef) and n.name=="save")
+            ns=dict(DBURL=True,q=c.execute,json=json,HandoffAbort=HandoffAbort)
+            exec(compile(ast.Module(body=[save_node],type_ignores=[]),"<order-save>","exec"),ns)
+            now=time.time();active={}
+            for eid,symbol in (("z-event","Z-USDT"),("a-event","A-USDT"),("m-event","M-USDT")):
+                e={"id":eid,"symbol":symbol,"event_type":"SYNTHETIC","_t0":now-60,
+                   "_next":0,"follow":{},"entries":{"market":{"px":100}}}
+                active[eid]=e;ns["save"](e)
+            old=synthetic_ns();old["ACTIVE"]=active
+            seal_drain(c,active,capture_runtime(old),ns["save"])
+            resumed=synthetic_ns()
+            real_rows=manifest._rows
+            def reordered(conn,ids):
+                found=real_rows(conn,ids)
+                return dict(sorted(found.items()))
+            with patch.object(manifest,"_rows",side_effect=reordered):
+                consume_drain(c,resumed,15)
+            self.assertEqual(list(resumed["ACTIVE"]),list(active))
+            self.assertEqual(resumed["ACTIVE"],active)
+            from recorder_v2_clean_launcher import load_and_patch
+            _,raw=load_and_patch()
+            ctx_node=next(n for n in ast.parse(raw).body if isinstance(n,ast.FunctionDef) and n.name=="follow_ctx")
+            def run_ctx(events):
+                import statistics
+                quotes=[]
+                def kl(sym,*args):
+                    quotes.append(sym)
+                    return [[0,1,1,1,1,10] for _ in range(25)],3
+                ctx={"time":type("Clock",(),{"time":lambda self:now})(),"statistics":statistics,
+                     "iso":lambda:"fixture","FOLLOW_CACHE":{},"kl":kl,
+                     "depth":lambda s:({"imbalance_10":0.2,"spread_pct":0.01},2),
+                     "oi_fun":lambda s:(100,0.01,2,2)}
+                exec(compile(ast.Module(body=[ctx_node],type_ignores=[]),"<deployed-follow-ctx>","exec"),ctx)
+                for e in events.values():ctx["follow_ctx"](e["symbol"])
+                return quotes,ctx["FOLLOW_CACHE"]
+            expected=run_ctx(active)
+            self.assertNotEqual(run_ctx(dict(sorted(active.items()))),expected)
+            self.assertEqual(run_ctx(resumed["ACTIVE"]),expected)
+            print("MARKET_ACTIVE_ORDER_REGRESSION_OK events=3 reordered_db_rows=true same_follow_cache=true",flush=True)
+        finally:c.close()
+    def test_invalid_or_missing_processing_order_blocks_resume(self):
+        from market_handoff_manifest import _encode
+        c,schema=new_schema()
+        try:
+            e=fixture_event(c);c.row_factory=psycopg.rows.tuple_row
+            ns=synthetic_ns();synthetic_seal(c,e,ns)
+            row=c.execute(f"SELECT content,sha256 FROM {TABLE}").fetchone()
+            body=_decode(*row)
+            for mode in ("missing","duplicate","extra","v2"):
+                bad=json.loads(json.dumps(body))
+                if mode=="missing":bad.pop("active_order")
+                if mode=="duplicate":bad["active_order"]=[e["id"],e["id"]]
+                if mode=="extra":bad["active_order"]=["not-existing"]
+                if mode=="v2":bad["version"]=2
+                content,sha=_encode(bad)
+                c.execute(f"UPDATE {TABLE} SET content=%s,sha256=%s",(content,sha))
+                with self.assertRaises(HandoffAbort):consume_drain(c,synthetic_ns(),15)
+                self.assertEqual(c.execute(f"SELECT phase FROM {TABLE}").fetchone()[0],"DRAINED")
+        finally:c.close()
     def test_atomic_seal_rollback(self):
         c,schema=new_schema()
         try:

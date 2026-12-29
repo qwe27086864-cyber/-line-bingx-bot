@@ -110,7 +110,12 @@ def seal_drain(conn, active, runtime, save):
             raise HandoffAbort("unreconciled recent durable active IDs")
         sealed_at=time.time()
         # Hash the exact DB representations (JSONB may normalize numeric spellings).
-        body={"version":2,"active":{k:digest(v) for k,v in rows.items()},"runtime":runtime}
+        # The real recorder iterates ACTIVE in insertion order and follow_ctx()
+        # clears its one-key cache when the next symbol differs. Mapping
+        # equality is insufficient; database rows and sorted-key JSON can
+        # reorder existing events and change the next cache/result.
+        body={"version":3,"active":{k:digest(v) for k,v in rows.items()},
+              "active_order":list(active),"runtime":runtime}
         data,sha=_encode(body)
         generation=(prev[0]+1) if prev else 1
         conn.execute(f"""INSERT INTO {TABLE}(singleton,generation,phase,sealed_at,content,sha256)
@@ -132,7 +137,7 @@ def consume_drain(conn, ns, tick, now=None):
             raise HandoffAbort("no unused clean checkpoint")
         generation,_,sealed_at,content,sha=row
         body=_decode(content,sha)
-        if body.get("version")!=2 or set(body)!={"version","active","runtime"}:
+        if body.get("version")!=3 or set(body)!={"version","active","active_order","runtime"}:
             raise HandoffAbort("checkpoint version mismatch")
         now=time.time() if now is None else now
         last_tick=body["runtime"]["last_tick"]
@@ -141,13 +146,21 @@ def consume_drain(conn, ns, tick, now=None):
         if not math.isfinite(last_tick) or not last_tick<=sealed_at<=now or now-last_tick>tick:
             raise HandoffAbort("market quote continuity unproved")
         hashes=body["active"]
+        order=body["active_order"]
+        if (not isinstance(hashes,dict) or not isinstance(order,list) or
+            any(not isinstance(k,str) for k in order) or
+            len(order)!=len(hashes) or set(order)!=set(hashes)):
+            raise HandoffAbort("checkpoint active processing order invalid")
+        if ns["ACTIVE"]:
+            raise HandoffAbort("restore target not empty")
         rows=_rows(conn,hashes)
         if set(rows)!=set(hashes) or any(digest(rows[k])!=hashes[k] for k in rows):
             raise HandoffAbort("active ID or content changed after drain")
         if _recent_ids(conn)-set(rows):
             raise HandoffAbort("new unreconciled active rows")
         restored={}
-        for k,e in rows.items():
+        for k in order:
+            e=rows[k]
             try:
                 checked=restore_checkpoint(k,e,now,tick)
             except RestoreRejected as ex:
