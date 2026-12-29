@@ -1,0 +1,48 @@
+name: VST full-horizon public quote parallel validation
+on:
+  push:
+    branches: [vst-handoff-full-horizon-20261229]
+    paths:
+      - 'parallel_market_readonly.py'
+      - 'market_handoff_manifest.py'
+      - '.github/workflows/vst-public-shadow-full-horizon.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vst-full-horizon-public-quote-validation
+  cancel-in-progress: false
+jobs:
+  same-input-shadow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 270
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned test dependency
+        run: python -m pip install 'psycopg[binary]==3.3.11'
+      - name: Start independent disposable loopback-only PostgreSQL
+        run: |
+          docker run --rm -d --network host --cpus=0.5 --memory=1g --name handoff-test-pg \
+            -e POSTGRES_USER=handoff_test_admin -e POSTGRES_DB=postgres \
+            -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18 -c listen_addresses=127.0.0.1 -p 55437
+          for i in $(seq 1 30); do
+            if python -c "import psycopg; c=psycopg.connect('host=127.0.0.1 port=55437 dbname=postgres user=handoff_test_admin connect_timeout=2'); print(c.execute('SELECT version()').fetchone()[0])"; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Verify complete runtime checkpoint and alias preservation
+        run: |
+          python recorder_handoff_v1.py check
+          python test_handoff_runtime_smoke.py
+      - name: 252-minute real public-quote same-input dual-version and Paper verification
+        run: python -u parallel_market_readonly.py --full-horizon
+      - name: Stop independent database
+        if: always()
+        run: docker stop handoff-test-pg || true

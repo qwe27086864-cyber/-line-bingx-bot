@@ -9,6 +9,7 @@ import ast
 import copy
 import json
 import random
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -30,6 +31,8 @@ ALLOWED={"/openApi/swap/v2/quote/contracts","/openApi/swap/v2/quote/ticker",
 TICK=15
 DURATION=375
 MAX_REQUESTS=220
+MAX_PER_TICK=40
+FULL_HORIZON=False
 
 class QuoteTape:
     """One HTTP GET per distinct quote request per tick, no auth and no redirects."""
@@ -45,7 +48,8 @@ class QuoteTape:
         if p and p.get("symbol") not in SYMBOLS:raise HandoffAbort("symbol outside test universe")
         key=path,tuple(sorted((p or {}).items()))
         if key not in self.cache:
-            if self.requests>=MAX_REQUESTS:raise HandoffAbort("bounded request allowance exhausted")
+            if self.requests>=MAX_REQUESTS or len(self.cache)>=MAX_PER_TICK:
+                raise HandoffAbort("bounded request allowance exhausted")
             self.requests+=1
             try:
                 start=time.monotonic()
@@ -82,6 +86,12 @@ def namespace(candidate, conn, tape):
     ns.update(time=CLOCK,datetime=FixedDatetime,getj=tape,TICK=TICK,DEEP=1,WICK_PER_MIN=3,NEG=1,
               DBURL="disposable-loopback-only",lastscan=0,last_tick=CLOCK.stamp,
               CONTRACTS=list(SYMBOLS),LAST_CONTRACT=CLOCK.stamp)
+    # Keep the same bounded universe across the normal hourly contract refresh.
+    underlying_refresh=ns["refresh_contracts"]
+    def restricted_refresh():
+        underlying_refresh()
+        ns["CONTRACTS"]=[s for s in ns["CONTRACTS"] if s in SYMBOLS]
+    ns["refresh_contracts"]=restricted_refresh
     ns["STATE"]["started"]=ns["iso"]()
     if not candidate:
         ns["random"]=random.Random(290126)
@@ -163,24 +173,41 @@ def run():
             max_age=max([max_age]+[r["capture_delay_ms"] for r in rows])
             if max_age>base.SIGNAL_MAX_AGE_SECONDS*1000:raise HandoffAbort("Paper signal exceeded existing expiry")
             # Actual cooperative writer seal/restore in disposable DB mid-stream.
-            if cycles>=10 and not seal_count:
-                seal_drain(c,new["ACTIVE"],capture_runtime(new),new["save"])
+            if cycles in ((10,480) if FULL_HORIZON else (10,)):
+                generation=seal_drain(c,new["ACTIVE"],capture_runtime(new),new["save"])
                 resumed=namespace(True,c,tape)
-                consume_drain(c,resumed,TICK)
+                if consume_drain(c,resumed,TICK)!=generation:raise HandoffAbort("generation mismatch")
                 new=resumed;compare(old,new);seal_count+=1
-                print("PUBLIC_SHADOW_HANDOFF_OK",json.dumps({"active":len(new["ACTIVE"]),"generation":1}),flush=True)
+                print("PUBLIC_SHADOW_HANDOFF_OK",json.dumps({"active":len(new["ACTIVE"]),"generation":generation}),flush=True)
             cycles+=1
             if cycles%4==0:print("PUBLIC_SHADOW_PROGRESS",json.dumps({"ticks":cycles,"active":len(new["ACTIVE"]),"matched_sides":len(actual),"request_count":tape.requests}),flush=True)
             elapsed=time.monotonic()-wall
             if elapsed>=TICK:raise HandoffAbort("public sampling cadence exceeded; continuity unproved")
             time.sleep(TICK-elapsed)
-        if not seal_count or cycles<20 or not expected:
+        if seal_count!=(2 if FULL_HORIZON else 1) or cycles<(960 if FULL_HORIZON else 20) or not expected:
             raise HandoffAbort("insufficient live shadow evidence (no eligible event or no completed handoff)")
         snapshots=sum(len(e["follow"]) for e in new["ACTIVE"].values())
         if not snapshots:raise HandoffAbort("no observed follow-up snapshots")
+        finalized=c.execute("SELECT event_id,payload FROM market_research_v8_outcomes").fetchall()
+        complete_horizon=0
+        for eid,payload in finalized:
+            if set(payload.get("follow",{}))!=set(map(str,new["FOLLOW"])):
+                raise HandoffAbort("settled event without complete observed horizons")
+            if eid in expected:complete_horizon+=1
+        closed_paper=p.execute("SELECT count(*) AS n FROM execution_learning_v1_outcomes").fetchone()["n"]
+        if FULL_HORIZON and (complete_horizon<1 or closed_paper<1):
+            raise HandoffAbort("full-horizon real eligible evidence insufficient")
         print("PUBLIC_SHADOW_ACCEPTANCE",json.dumps({"same_input_ticks":cycles,"symbols":len(selected),
               "active_events":len(new["ACTIVE"]),"follow_snapshots":snapshots,"matched_paper_sides":len(expected)*2,
               "max_capture_delay_ms":max_age,"cooperative_restores":seal_count,"quote_requests":tape.requests,
+              "full_horizon_mode":FULL_HORIZON,"settled_market_events":len(finalized),
+              "eligible_complete_240m_events":complete_horizon,"paper_policy_outcomes":closed_paper,
               "production_writes":False,"orders":False,"legacy_export_verified":False}),flush=True)
 if __name__=="__main__":
+    if sys.argv[1:]==["--full-horizon"]:
+        FULL_HORIZON=True
+        DURATION=4*3600+12*60
+        MAX_REQUESTS=12000
+    elif sys.argv[1:]:
+        raise SystemExit("unsupported argument")
     run()
