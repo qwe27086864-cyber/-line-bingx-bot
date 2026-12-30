@@ -8,6 +8,8 @@ frames seal the explicitly separate epoch. No production DB or private API.
 """
 import argparse
 import contextlib
+from collections import deque
+import itertools
 import fcntl
 import hashlib
 import json
@@ -164,10 +166,20 @@ def restrict_public(path,obj):
     require(len(selected)==len(MARKETS) and {x["symbol"] for x in selected}==set(MARKETS),"incomplete public universe")
     return result
 
+class RollingBudget:
+    """At most the approved 12000 requests in any 1320 consecutive frames."""
+    def __init__(self,span=BLOCK_FRAMES,limit=BLOCK_REQUESTS):
+        require(type(span) is int and span>=2 and type(limit) is int and limit>0,"invalid rolling budget")
+        self.used=deque(maxlen=span-1);self.limit=limit
+    def remaining(self):return self.limit-sum(self.used)
+    def commit(self,n):
+        require(type(n) is int and 0<=n<=self.remaining(),"rolling budget exceeded")
+        self.used.append(n)
+
 def run_live(path,frames):
     verify()
     # Start a separate dataset; no restart that fabricates missing frames.
-    require(1<=frames<=BLOCK_FRAMES,"bounded first live epoch")
+    require(type(frames) is int and 0<=frames<=BLOCK_FRAMES,"bounded batch or continuous live epoch")
     path=Path(path).absolute()
     resource_guard(path)
     c=Contract("shadow-public-live-"+uuid.uuid4().hex,source_digest(),45000)
@@ -175,13 +187,19 @@ def run_live(path,frames):
         a=MarketAdapter(j,"public_bingx","public_12_bounded",stdlib_only=True)
         tape=SafeTape(ALLOWED,MARKETS,15,BLOCK_REQUESTS,FRAME_BUDGET,Rejected)
         mono=time.monotonic();wall=time.time_ns()//1000000
-        for seq in range(1,frames+1):
+        budget=RollingBudget()
+        print("MARKET_INTAKE_START "+json.dumps({"epoch":c.epoch,"continuous":frames==0,
+              "markets":len(MARKETS),"frame_seconds":15,"orders":False,"actual_paper":False}),flush=True)
+        seqs=itertools.count(1) if frames==0 else range(1,frames+1)
+        for seq in seqs:
             target=mono+(seq-1)*15
             try:
                 resource_guard(path)
                 remaining=target-time.monotonic()
                 if remaining>0:time.sleep(remaining)
                 tape.reset(deadline=target+15)
+                before=tape.requests
+                tape.total_budget=before+budget.remaining()
                 def fetch(route,params):
                     response,lat=tape(route,params or None)
                     return restrict_public(route,response),lat
@@ -190,24 +208,27 @@ def run_live(path,frames):
                 f=a.step_public(seq,wall+(seq-1)*15000,observed,fetch)
                 require(time.monotonic()<target+15,"frame completion deadline exceeded")
                 require(tape.errors==0,"public quote error")
+                budget.commit(tape.requests-before)
                 print("MARKET_INTAKE_LIVE "+json.dumps({"seq":seq,"markets":len(f["quotes"]),
                       "active":len(f["active"]),"events":len(f["new_events"]),"outcomes":len(f["finalized"]),
                       "capture_ms":f["capture_ms"]-f["observed_ms"],"requests":tape.requests,
                       "recovered":tape.recovered,"actual_paper":False,"orders":False}),flush=True)
             except BaseException as e:
                 last=j._last()
-                if (last[0] if last else 0)==seq-1 and not j.c.execute("SELECT 1 FROM gaps").fetchone():
-                    j.record_gap(seq,"capture stopped: "+type(e).__name__)
+                if not j.c.execute("SELECT 1 FROM gaps").fetchone():
+                    j.record_gap((last[0]+1 if last else 1),"capture stopped: "+type(e).__name__)
+                print("MARKET_INTAKE_STOP "+json.dumps({"seq":seq,"reason":type(e).__name__,
+                      "orders":False,"production_ready":False}),flush=True)
                 raise
         summary=j.recover()
         print("MARKET_INTAKE_BATCH_OK "+json.dumps({k:v for k,v in summary.items() if k!="frame"}),flush=True)
-        # A planned stop is not seamless continuation. Never reuse this epoch
-        # after the next frame's actual time has passed.
+        # A planned stop is not seamless continuation.
+        j.record_gap(frames+1,"bounded capture ended; no continuous source beyond this point")
     return 0
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--new-file",required=True)
-    p.add_argument("--frames",required=True,type=int)
+    p.add_argument("--frames",required=True,type=int,help="0 keeps collecting while all resource/input guards hold")
     args=p.parse_args()
     run_live(args.new_file,args.frames)

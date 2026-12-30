@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from rebuild.journal import Rejected, MARKETS, encode
 from rebuild.market_adapter import MarketAdapter
-from rebuild.market_intake import SQLiteJournal, restrict_public, source_digest
+from rebuild.market_intake import SQLiteJournal, restrict_public, source_digest, RollingBudget
 from rebuild.test_journal import contract, frame, event, BASE
 from rebuild.test_market_adapter import fixture_fetch
 
@@ -64,6 +64,15 @@ class Intake(unittest.TestCase):
         self.assertEqual(restrict_public("/ticker",x)["data"],rows)
         with self.assertRaises(Rejected):restrict_public("/ticker",{"data":rows[:-1]})
         with self.assertRaises(Rejected):restrict_public("/ticker",{"data":rows[:-1]+[rows[0]]})
+    def test_rolling_budget_not_reset_at_block_boundary(self):
+        b=RollingBudget(span=3,limit=10)
+        b.commit(6);b.commit(3)
+        self.assertEqual(b.remaining(),1)
+        with self.assertRaises(Rejected):b.commit(2)
+        b.commit(1)
+        self.assertEqual(b.remaining(),6)
+        b.commit(6)
+        self.assertEqual(b.remaining(),3)
     def test_source_digest_matches_existing_contract(self):
         self.assertEqual(source_digest(),contract().source_digest)
 
