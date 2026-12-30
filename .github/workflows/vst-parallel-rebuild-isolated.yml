@@ -21,7 +21,7 @@ jobs:
       - name: Prove source identity and offline regression
         run: |
           python -m rebuild.source_guard
-          python -m unittest -v rebuild.test_journal.Domain test_vst_ack_native_id test_accounting_split_v3 rebuild.test_public_quote_safe rebuild.test_vst_routing_batch.Domain rebuild.test_vst_ack_history_window.Domain rebuild.test_public_horizon_gate.Domain rebuild.test_three_layer_lineage.Domain rebuild.test_historical_archive.Domain rebuild.test_feedback_cycle.Domain rebuild.test_market_intake rebuild.test_paper_intake.Domain
+          python -m unittest -v rebuild.test_journal.Domain test_vst_ack_native_id test_accounting_split_v3 rebuild.test_public_quote_safe rebuild.test_vst_routing_batch.Domain rebuild.test_vst_ack_history_window.Domain rebuild.test_public_horizon_gate.Domain rebuild.test_three_layer_lineage.Domain rebuild.test_historical_archive.Domain rebuild.test_feedback_cycle.Domain rebuild.test_market_intake rebuild.test_paper_intake.Domain rebuild.test_vst_readonly_intake
       - name: Install test driver
         run: python -m pip install 'psycopg[binary]==3.3.11'
       - name: Start disposable loopback-only PostgreSQL
