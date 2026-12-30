@@ -1,0 +1,40 @@
+{
+  "version": "MAINTENANCE_BOUNDARY_V1",
+  "authorization": "User explicitly accepted incomplete live tracking events being excluded from future learning, not deletion of stored records.",
+  "market": {
+    "service_id": "srv-dbvc1q8u01pc73de6q70",
+    "live_source": "568422fdb23a68ff21fb580dfe93f4316142bf7e",
+    "suspension_state": "suspended",
+    "suspension_updated_at_utc": "2026-12-30T03:07:01.417256Z",
+    "last_observed_status_utc": "2026-12-30T03:08:31.032979591Z",
+    "last_observed_active": 2409,
+    "last_observed_final": 208634,
+    "last_observed_tick": 98888,
+    "exact_shutdown_time_verified": false,
+    "active_ids_complete_verified": false
+  },
+  "postgres": {
+    "service_id": "dpg-db02jmdg1s2s73cb8t50-a",
+    "state": "available",
+    "suspended": false,
+    "production_write_performed": false,
+    "complete_backup_verified": false
+  },
+  "vst": {
+    "last_feedback_source_time_utc": "2026-12-30T03:07:49.435285Z",
+    "open_count": 1,
+    "entry_pending": 1,
+    "exit_pending": 0,
+    "accounting_review": 2,
+    "matched_provisional": 398,
+    "keep_executor_and_feedback_running": true
+  },
+  "rules": [
+    "Do not delete or rewrite original stored historical data or learned parameters.",
+    "Treat the interrupted unfinalized legacy cohort as incomplete and ineligible for new learning or VST execution; do not replay legacy signals. Exact boundary and identifiers require independently verifiable evidence.",
+    "Do not exclude completed historical outcomes simply because they predate the pause.",
+    "Record maintenance downtime as an explicit gap; do not fabricate backfilled live execution.",
+    "New production architecture must consume historical finalized evidence and preserve old VST identity/ownership; no trade or credential mutation authorized by this record."
+  ],
+  "production_cutover_complete": false
+}
