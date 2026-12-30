@@ -21,7 +21,7 @@ def denied(*args,**kwargs):
     raise Rejected("direct network/database operation denied")
 
 class MarketAdapter:
-    def __init__(self,journal,source="synthetic_fixture",profile="original_fixture_defaults"):
+    def __init__(self,journal,source="synthetic_fixture",profile="original_fixture_defaults", *, stdlib_only=False):
         require((source,profile) in (("synthetic_fixture","original_fixture_defaults"),("public_bingx","public_12_bounded")),"unsupported isolated source/profile")
         self.source=source
         self.profile=profile
@@ -32,7 +32,16 @@ class MarketAdapter:
         boundary='\nthreading.Thread(target=lambda:ThreadingHTTPServer(("0.0.0.0",PORT),W).serve_forever(),daemon=True).start()'
         require(src.count(boundary)==1,"pinned scanner boundary changed")
         ns={}
-        exec(compile(src.split(boundary)[0],path,"exec"),ns,ns)
+        isolated_src=src.split(boundary)[0]
+        if stdlib_only:
+            # The database driver is unused: all scanner DB hooks below fail
+            # closed. On the stdlib-only research host, remove only this exact
+            # import, not a single scanner decision or configuration.
+            original_import="import os,json,time,statistics,threading,urllib.request,urllib.parse,urllib.error,random,psycopg\n"
+            require(isolated_src.startswith(original_import),"exact pinned import changed")
+            isolated_src=isolated_src.replace(original_import,original_import.replace(",psycopg",""),1)
+            ns["psycopg"]=type("DisabledDatabaseDriver",(),{"connect":staticmethod(denied)})()
+        exec(compile(isolated_src,path,"exec"),ns,ns)
         clock=self.clock
         class FixedDatetime(datetime):
             @classmethod
