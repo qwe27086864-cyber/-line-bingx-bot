@@ -5,13 +5,14 @@ on:
     paths:
       - 'rebuild/public_shadow.py'
       - 'rebuild/public_quote_safe.py'
+      - 'rebuild/public_horizon_gate.py'
       - '.github/workflows/vst-parallel-rebuild-public.yml'
 permissions:
   contents: read
 jobs:
   public-shadow:
     runs-on: ubuntu-latest
-    timeout-minutes: 275
+    timeout-minutes: 345
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,7 +24,7 @@ jobs:
       - name: Verify isolated DB and unchanged strategy files
         run: |
           python -m rebuild.source_guard
-          python -m unittest -v rebuild.test_public_quote_safe
+          python -m unittest -v rebuild.test_public_quote_safe rebuild.test_public_horizon_gate
           docker run --rm -d --network host --cpus=2 --memory=2g --name rebuild-test-pg \
             -e POSTGRES_USER=rebuild_test_admin -e POSTGRES_DB=vst_rebuild_test \
             -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18 -c listen_addresses=127.0.0.1 -p 55438
@@ -32,7 +33,7 @@ jobs:
             sleep 2
           done
           exit 1
-      - name: Original Market plus rebuilt journal, actual Paper capture 252min
+      - name: Original Market plus rebuilt journal, actual Paper capture 330min
         run: python -u -m rebuild.public_shadow
       - name: Stop disposable database
         if: always()

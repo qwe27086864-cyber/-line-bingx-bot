@@ -81,3 +81,38 @@ provided independent decision matrix and durable projection; the test fixture
 does not establish real deployed router eligibility, ACK resolution, fills,
 or zero live missed/expired signals. The existing native ACK locator and
 strict split-fill accounting proofs remain unchanged.
+
+### Bounded original-submit-time ACK history (candidate only)
+
+The existing reviewed VST transport searched the most recent 100 orders for
+the same symbol after a direct ACK lookup failed. A still-unresolved original
+order can be outside that page. The opt-in exact-copy patcher
+`rebuild.prepare_vst_ack_history` retains the native-ID locator, existing
+single POST, durable intent, 30-second per-ID history cooldown, original
+endpoint cooldown/quarantine and identity/position verification. It changes
+only the one existing history GET to a bounded window around the original
+durable submission timestamp (120s before, at most 600s after, no future
+query), with the same 100 result cap. The window is a lookup selector, not a
+new signal lifetime or an inference of absence/no fill. Incomplete/full
+pages, conflicting aliases, wrong native IDs, ambiguous identity, and
+missing/invalid timestamps remain unresolved. No safety gate is bypassed.
+The existing reviewed source bundle is required and its four hashes must
+match. It is not evidence of the deployed source revision or the root cause
+of every actual ACK failure. No real private API calls or orders occur in
+the fixtures; the new exact-copy source integration was tested locally.
+
+### Public horizon opportunity window
+
+Run 52614443823 finished all 1008 shared frames on 12 markets, 14 Paper
+capture sides, maximum capture 5967ms, 2 restores, 6050 public requests
+and 5 recovered public quotes. It failed the final required actual horizon
+evidence gate; the first Paper pair appeared around elapsed minute 49,
+after the initial 12-minute opportunity window. No acceptance was emitted
+and the exact complete Market/Paper outcome counts were not logged.
+The next run uses 330 real minutes (90-minute opportunity window before
+240-minute horizons); the original requirement for positive complete
+non-control Market outcomes AND actual Paper policy outcomes remains
+unchanged. Same 12 markets, 15-second frames, strategy profile, 12000/40
+request budgets, safe quote retry and TTL. Terminal failures now print
+actual count metrics when the opportunity window is insufficient. It
+still cannot prove live legacy state transfer or VST actual execution.

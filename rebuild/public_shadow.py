@@ -1,4 +1,4 @@
-"""Independent 252-minute real public quote test for the rebuilt journal.
+"""Independent 330-minute real public quote test for the rebuilt journal.
 
 No secrets/production DB or order APIs. The old scanner reference and rebuilt
 scanner share one bounded quote stream. All input gaps fail closed; synthetic
@@ -20,7 +20,7 @@ from rebuild.source_guard import verify
 ALLOWED={"/openApi/swap/v2/quote/contracts","/openApi/swap/v2/quote/ticker",
          "/openApi/swap/v3/quote/klines","/openApi/swap/v2/quote/depth",
          "/openApi/swap/v2/quote/openInterest","/openApi/swap/v2/quote/premiumIndex"}
-DURATION_FRAMES=1008
+from rebuild.public_horizon_gate import DURATION_FRAMES, passes as horizon_passes
 class Reference:
     """Independent in-memory reference; only the new writer persists frames."""
     def __init__(self,contract):
@@ -137,11 +137,14 @@ def run():
             require(set(e.get("follow",{}))=={"1","3","5","15","30","60","120","240"},"incomplete actual Market horizon")
             if e["event_type"]!="NORMAL_CONTROL":eligible_240+=1
         paper_outcomes=p.execute("SELECT count(*) AS n FROM execution_learning_v1_outcomes").fetchone()["n"]
-        require(cycles==DURATION_FRAMES and restores==2 and eligible_240>0 and paper_outcomes>0,"insufficient complete actual horizon evidence")
-        print("REBUILD_PUBLIC_ACCEPTANCE",json.dumps({"frames":cycles,"markets":12,"actual_paper_sides":matched,
-              "max_capture_ms":max_capture,"restores":restores,"complete_240m_events":eligible_240,
-              "paper_policy_outcomes":paper_outcomes,"quote_requests":tape.requests,"recovered_quotes":tape.recovered,
-              "legacy_export_verified":False,"production_writes":False,"orders":False}),flush=True)
+        terminal={"frames":cycles,"markets":12,"actual_paper_sides":matched,
+                  "max_capture_ms":max_capture,"restores":restores,"complete_240m_events":eligible_240,
+                  "paper_policy_outcomes":paper_outcomes,"quote_requests":tape.requests,"recovered_quotes":tape.recovered,
+                  "legacy_export_verified":False,"production_writes":False,"orders":False}
+        if not horizon_passes(cycles,restores,eligible_240,paper_outcomes):
+            print("REBUILD_PUBLIC_TERMINAL",json.dumps({**terminal,"error":"insufficient complete actual horizon evidence"}),flush=True)
+            raise Rejected("insufficient complete actual horizon evidence")
+        print("REBUILD_PUBLIC_ACCEPTANCE",json.dumps(terminal),flush=True)
     finally:
         p.close();j.close()
 if __name__=="__main__":run()
