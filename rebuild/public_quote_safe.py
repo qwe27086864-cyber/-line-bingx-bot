@@ -3,7 +3,7 @@
 No quote is fabricated or substituted. Recover only a known temporary failure
 inside the original scheduled frame; signal TTL, coverage, comparison and
 cadence gates remain unchanged. Rate-limit/blocked/unknown codes terminate.
-The documented internal error 109500 is retryable only on public swap klines.
+The documented internal/network errors 109500 and 109701 are retryable only on public swap klines.
 """
 import copy
 import json
@@ -54,12 +54,13 @@ class SafeTape:
             code=str(obj.get("code"))
             if code!="0":
                 # BingX swap-market API reference: 100500 system busy; 109500
-                # internal server error. Limit the new recovery to the exact
-                # public GET endpoint that failed the two long rehearsals.
+                # internal server error; 109701 network request exception.
+                # Limit recovery to the affected public GET kline endpoint.
                 # https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-market/api-reference.md
+                # https://github.com/BingX-API/api-ai-skills/blob/main/skills/references/error-codes.md
                 # Rate limits, circuit breakers and unknown codes never retry.
                 safe=code if code.isascii() and code.isdigit() and len(code)<=12 else "UNKNOWN"
-                kline_internal=(safe=="109500" and path=="/openApi/swap/v3/quote/klines")
+                kline_internal=(safe in ("109500","109701") and path=="/openApi/swap/v3/quote/klines")
                 raise QuoteFailure("venue_code",safe,transient=(safe=="100500" or kline_internal),
                                    delay=1.0 if kline_internal else .75)
             if "data" not in obj:raise QuoteFailure("missing_data")

@@ -101,4 +101,28 @@ class QuoteTests(unittest.TestCase):
         t,c,o=self.make([{"code":0},OK])
         with self.assertRaises(RuntimeError):t(P)
         self.assertEqual(len(o.calls),1)
+    def test_kline_network_exception_recovers_same_get_once(self):
+        t,c,o=self.make([{"code":109701},OK]);a=t(K,KP);b=t(K,KP)
+        self.assertEqual(a,b);self.assertEqual(c.t,1);self.assertEqual(t.recovered,1)
+        self.assertEqual(t.errors,0);self.assertEqual(t.requests,2)
+        self.assertEqual(o.calls[0][:2],o.calls[1][:2]);self.assertEqual(o.calls[0][1],"GET")
+    def test_kline_network_exception_persistent_or_followed_by_block_fails_closed(self):
+        for second in (109701,100410,109429,109425,999999):
+            t,c,o=self.make([{"code":109701},{"code":second},OK])
+            for _ in range(2):
+                with self.assertRaises(RuntimeError):t(K,KP)
+            self.assertEqual(len(o.calls),2);self.assertEqual(t.errors,1);self.assertEqual(t.recovered,0)
+    def test_kline_network_exception_respects_both_request_budgets(self):
+        for total,frame in ((1,4),(20,1)):
+            t,c,o=self.make([{"code":109701},OK],total,frame)
+            with self.assertRaises(RuntimeError):t(K,KP)
+            self.assertEqual(len(o.calls),1);self.assertEqual(t.errors,1)
+    def test_kline_network_exception_does_not_extend_deadline(self):
+        t,c,o=self.make([{"code":109701},OK]);c.t=13.1;t.reset(deadline=15)
+        with self.assertRaises(RuntimeError):t(K,KP)
+        self.assertEqual(len(o.calls),1);self.assertEqual(t.deadline,15)
+    def test_network_exception_other_endpoint_not_retried(self):
+        t,c,o=self.make([{"code":109701},OK])
+        with self.assertRaises(RuntimeError):t(P)
+        self.assertEqual(len(o.calls),1);self.assertEqual(t.recovered,0)
 if __name__=="__main__":unittest.main(verbosity=2)
